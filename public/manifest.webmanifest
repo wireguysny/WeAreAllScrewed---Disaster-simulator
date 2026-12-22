@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "We Are All Screwed",
+  "short_name": "All Screwed",
+  "description": "Offline NASA command center catastrophe simulator for nuclear strikes, meteor impacts, and supervolcanoes with wind fallout maps and evacuation routes.",
+  "theme_color": "#07090E",
+  "background_color": "#07090E",
+  "display": "standalone",
+  "orientation": "any",
+  "start_url": "/",
+  "scope": "/",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

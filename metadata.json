@@ -1,0 +1,6 @@
+{
+  "name": "We Are All Screwed",
+  "description": "Low-data offline NASA command center simulator for nuclear strikes, meteor impacts, and supervolcano eruptions with real-time wind fallout maps, casualty forecasts, and evacuation routes.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

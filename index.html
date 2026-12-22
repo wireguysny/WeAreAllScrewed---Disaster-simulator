@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>We Are All Screwed – Nuclear Fallout &amp; Catastrophe Simulator</title>
+    <meta
+      name="description"
+      content="Free offline catastrophe simulator for nuclear strikes, meteor impacts, and supervolcano eruptions with live Open-Meteo wind fallout and evacuation routes."
+    />
+    <link rel="canonical" href="https://weareallscrewed.com/" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+
+    <!-- OpenGraph Social Card -->
+    <meta property="og:title" content="We Are All Screwed – Nuclear Fallout &amp; Catastrophe Simulator" />
+    <meta
+      property="og:description"
+      content="Low-data offline catastrophe simulator (~2.4 MB cached atlas, ~0.8 KB Open-Meteo wind sync) for nuclear, meteor, and volcano scenarios with evacuation routing."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://weareallscrewed.com/" />
+    <meta property="og:site_name" content="We Are All Screwed" />
+    <meta property="og:image" content="https://weareallscrewed.com/og-preview.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="We Are All Screwed offline nuclear fallout, blast ring, and evacuation simulator map"
+    />
+
+    <!-- Twitter / X Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="We Are All Screwed – Nuclear Fallout &amp; Catastrophe Simulator" />
+    <meta
+      name="twitter:description"
+      content="~2.4 MB offline vector atlas, ~0.8 KB live wind sync, 7-10 fallout decay, shelter PF calculator, and crosswind evacuation routes."
+    />
+    <meta name="twitter:image" content="https://weareallscrewed.com/og-preview.png" />
+    <meta
+      name="twitter:image:alt"
+      content="We Are All Screwed offline nuclear fallout, blast ring, and evacuation simulator map"
+    />
+
+    <!-- Schema.org Structured Data (WebApplication + FAQPage) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebApplication",
+            "name": "We Are All Screwed",
+            "url": "https://weareallscrewed.com/",
+            "image": "https://weareallscrewed.com/og-preview.png",
+            "applicationCategory": "UtilitiesApplication",
+            "operatingSystem": "Any (Web / PWA)",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "description": "Free, zero-tracking, low-data offline catastrophe simulator for nuclear strikes, meteor impacts, and supervolcano eruptions with live Open-Meteo wind fallout modeling (10 m surface and 300 hPa jet stream), 0.5 rad/hr exit benchmark, shelter PF calculator, and crosswind evacuation routing."
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Where do these blast rings and fallout numbers actually come from?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Nuclear blast and thermal radii use standard Glasstone-Dolan scaling laws, radiation drop-off follows the classic 7-10 decay rule, meteor strikes use Earth Impact kinetic energy and crater scaling equations, and live wind plumes pull 10 m surface and 300 hPa (~9 km / 30,000 ft) upper-level jet stream vectors from Open-Meteo (or offline climate averages if you have no signal)."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "What does the \"Safe to Exit\" radiation threshold actually mean?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "For nuclear fallout, the timer solves for when outdoor radiation drops to 0.5 rad/hr or lower using the 7-10 decay rule (every 7x increase in time cuts radiation by ~90%). That 0.5 rad/hr cutoff is a rough emergency evacuation benchmark — not zero radiation — so staying put 24 to 48+ hours or until officials give the all-clear is always safer."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How accurate are the death tolls and fallout paths?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "They are solid ballpark estimates rather than exact predictions, because real-world terrain, urban skylines, shifting local winds, and people taking shelter change local outcomes."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Are you tracking my GPS location or storing my data?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. The entire simulator runs locally inside your browser with no user accounts, no tracking databases, and no stored coordinates."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+
+    <meta name="theme-color" content="#07090E" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="All Screwed" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#07090E] text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
+    <div id="root">
+      <main style="max-width:960px;margin:0 auto;padding:32px 20px;font-family:'IBM Plex Sans',system-ui,sans-serif;color:#e2e8f0;background:#07090e;">
+        <h1 style="font-size:28px;font-weight:700;margin:0 0 12px;color:#f8fafc;">
+          We Are All Screwed – Offline Nuclear Fallout &amp; Catastrophe Simulator
+        </h1>
+        <p style="font-size:15px;line-height:1.6;color:#cbd5e1;margin:0 0 16px;">
+          Free, zero-tracking, low-data offline catastrophe simulator for nuclear strikes, meteor
+          impacts, ocean megatsunamis, and supervolcano eruptions. Uses live Open-Meteo 10 m
+          surface and 300 hPa (~9 km) jet stream winds, Glasstone-Dolan blast scaling, 7-10 fallout
+          decay (0.5 rad/hr exit benchmark), Shelter Protection Factor (PF) calculations, and
+          crosswind evacuation routes.
+        </p>
+        <nav aria-label="Popular catastrophe simulations" style="margin:0 0 20px;">
+          <a href="/?preset=nyc-nuclear" style="color:#67e8f9;margin-right:16px;">NYC 800 kt Nuclear Strike</a>
+          <a href="/?preset=yellowstone-supervolcano" style="color:#67e8f9;margin-right:16px;">Yellowstone VEI-8 Supervolcano</a>
+          <a href="/?preset=atlantic-tsunami" style="color:#67e8f9;margin-right:16px;">Atlantic Asteroid Megatsunami</a>
+          <a href="/?preset=shelter-calculator" style="color:#67e8f9;">Shelter PF &amp; Go-Bag Calculator</a>
+        </nav>
+        <noscript>
+          <p style="padding:12px;border:1px solid #f59e0b;color:#fde68a;font-size:14px;">
+            JavaScript is required to run the interactive map and live physics simulator. For real
+            emergency guidance, visit Ready.gov.
+          </p>
+        </noscript>
+      </main>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
