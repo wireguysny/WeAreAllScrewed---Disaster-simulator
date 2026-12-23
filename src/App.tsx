@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Heart, LocateFixed, Share2, SlidersHorizontal, WifiOff } from 'lucide-react';
 import {
   BurstType,
@@ -8,6 +8,7 @@ import {
   HostileAttackScenario,
   MeteorConfig,
   NuclearConfig,
+  RegionalWindNode,
   ShelterType,
   SupervolcanoConfig,
   WindVector,
@@ -20,10 +21,13 @@ import {
 import {
   findNearestCity,
   findNearestOceanPoint,
+  haversineKm,
+  isPointOnLand,
   runCatastropheSimulation,
 } from './engine/physics';
 import {
   fetchLightweightWind,
+  fetchRegionalWindField,
   getOfflineClimatologicalWind,
 } from './services/windService';
 import { usePWAInstall } from './hooks/usePWAInstall';
@@ -35,10 +39,8 @@ import { DirectHitPanel } from './components/DirectHitPanel';
 import { ImpactScaleVisualizer } from './components/ImpactScaleVisualizer';
 import { PWAInstallModal } from './components/PWAInstallModal';
 import { ShareResultModal } from './components/ShareResultModal';
-import {
-  MethodologyDisclaimer,
-  SeoPresetId,
-} from './components/MethodologyDisclaimer';
+import { MethodologyDisclaimer } from './components/MethodologyDisclaimer';
+import { ContributionsSection } from './components/ContributionsSection';
 
 const STORAGE_KEY = 'waas_user_prefs_v1';
 
@@ -67,20 +69,8 @@ function parseInitialUrlParams() {
   const volcParam = p.get('volc');
   const scenParam = p.get('scen');
   const shelterParam = p.get('shelter');
-  const presetParam = p.get('preset');
-
-  const validPresets: SeoPresetId[] = [
-    'nyc-nuclear',
-    'yellowstone-supervolcano',
-    'atlantic-tsunami',
-    'shelter-calculator',
-  ];
 
   return {
-    preset:
-      presetParam && validPresets.includes(presetParam as SeoPresetId)
-        ? (presetParam as SeoPresetId)
-        : null,
     userPoint:
       p.has('lat') && p.has('lon') && Number.isFinite(lat) && Number.isFinite(lon)
         ? { lat: Math.max(-80, Math.min(80, lat)), lon: Math.max(-180, Math.min(180, lon)) }
@@ -204,6 +194,8 @@ export default function App() {
   const [wind, setWind] = useState<WindVector>(() =>
     getOfflineClimatologicalWind(initialUrl?.userPoint ?? savedPrefs.userPoint)
   );
+  const [regionalWindField, setRegionalWindField] = useState<RegionalWindNode[]>([]);
+  const [mapViewCenter, setMapViewCenter] = useState<GeoPoint | null>(null);
   const [totalBytesUsed, setTotalBytesUsed] = useState<number>(0);
   const [elapsedHours, setElapsedHours] = useState<number>(6);
   const [locating, setLocating] = useState(false);
@@ -254,10 +246,88 @@ export default function App() {
     }
   }, [hostileScenarios, activeHostileScenarioId]);
 
-  // Fetch ultra-lightweight wind vector when target location or low-data mode changes
+  // Fetch ultra-lightweight wind vector for the active detonation Ground Zero (with stale-request protection)
+  const windRequestIdRef = useRef(0);
+  const regionalWindRequestIdRef = useRef(0);
+
+  const windAnchorPoint = useMemo<GeoPoint>(() => {
+    if (mode === 'supervolcano') {
+      const site =
+        SUPERVOLCANO_SITES.find((s) => s.id === supervolcano.siteId) ??
+        SUPERVOLCANO_SITES[0];
+      return { lat: site.lat, lon: site.lon };
+    }
+    if (mode === 'nuclear' && activeHostileScenario && activeHostileScenario.incomingTargets.length > 0) {
+      let closest = activeHostileScenario.incomingTargets[0];
+      let bestDist = Infinity;
+      for (const t of activeHostileScenario.incomingTargets) {
+        const d = haversineKm(userPoint, { lat: t.lat, lon: t.lon });
+        if (d < bestDist) {
+          bestDist = d;
+          closest = t;
+        }
+      }
+      return { lat: closest.lat, lon: closest.lon };
+    }
+    if (
+      customGroundZero &&
+      ((mode === 'nuclear' && nuclear.targetAnchor === 'custom-pin') ||
+        (mode === 'meteor' && meteor.targetAnchor === 'custom-pin'))
+    ) {
+      return customGroundZero;
+    }
+    if (mode === 'nuclear' && (nuclear.scenarioId === 'direct-local' || nuclear.targetAnchor === 'user-location')) {
+      return userPoint;
+    }
+    return { lat: nearestCity.lat, lon: nearestCity.lon };
+  }, [
+    mode,
+    supervolcano.siteId,
+    activeHostileScenario,
+    customGroundZero,
+    nuclear.targetAnchor,
+    nuclear.scenarioId,
+    meteor.targetAnchor,
+    userPoint,
+    nearestCity.lat,
+    nearestCity.lon,
+  ]);
+
+  // Build spatial sample points (active strike nodes + 3x3 regional grid) for 1-request Open-Meteo batch wind field
+  const regionalWindSamplePoints = useMemo<GeoPoint[]>(() => {
+    const pts: GeoPoint[] = [];
+    if (mode === 'nuclear' && activeHostileScenario) {
+      for (const t of activeHostileScenario.incomingTargets) {
+        pts.push({ lat: t.lat, lon: t.lon });
+      }
+    }
+    const gridCenter = mapViewCenter ?? windAnchorPoint;
+    const latStep = 7.5;
+    const lonStep = 11.5;
+    for (const dLat of [-latStep, 0, latStep]) {
+      for (const dLon of [-lonStep, 0, lonStep]) {
+        const lat = Math.max(-72, Math.min(72, gridCenter.lat + dLat));
+        let lon = gridCenter.lon + dLon;
+        if (lon > 179) lon -= 360;
+        if (lon < -179) lon += 360;
+        pts.push({ lat: +lat.toFixed(2), lon: +lon.toFixed(2) });
+      }
+    }
+    return pts;
+  }, [
+    mode,
+    activeHostileScenario,
+    windAnchorPoint.lat,
+    windAnchorPoint.lon,
+    mapViewCenter?.lat,
+    mapViewCenter?.lon,
+  ]);
+
   const syncWind = useCallback(
-    async (targetPt: GeoPoint, offlineOnly: boolean) => {
-      const vec = await fetchLightweightWind(targetPt, offlineOnly);
+    async (targetPt: GeoPoint, offlineOnly: boolean, forceRefresh = false) => {
+      const reqId = ++windRequestIdRef.current;
+      const vec = await fetchLightweightWind(targetPt, offlineOnly, forceRefresh);
+      if (reqId !== windRequestIdRef.current) return; // ignore stale response after rapid location switch
       setWind(vec);
       if (vec.bytesUsed > 0) {
         setTotalBytesUsed((prev) => prev + vec.bytesUsed);
@@ -266,18 +336,26 @@ export default function App() {
     []
   );
 
+  const syncRegionalWind = useCallback(
+    async (pts: GeoPoint[], offlineOnly: boolean, forceRefresh = false) => {
+      const reqId = ++regionalWindRequestIdRef.current;
+      const { nodes, bytesUsed } = await fetchRegionalWindField(pts, offlineOnly, forceRefresh);
+      if (reqId !== regionalWindRequestIdRef.current) return;
+      setRegionalWindField(nodes);
+      if (bytesUsed > 0) {
+        setTotalBytesUsed((prev) => prev + bytesUsed);
+      }
+    },
+    []
+  );
+
   useEffect(() => {
-    const targetPt =
-      mode === 'supervolcano'
-        ? (() => {
-            const site =
-              SUPERVOLCANO_SITES.find((s) => s.id === supervolcano.siteId) ??
-              SUPERVOLCANO_SITES[0];
-            return { lat: site.lat, lon: site.lon };
-          })()
-        : userPoint;
-    void syncWind(targetPt, lowDataMode);
-  }, [mode, userPoint.lat, userPoint.lon, supervolcano.siteId, lowDataMode, syncWind]);
+    void syncWind(windAnchorPoint, lowDataMode, false);
+  }, [windAnchorPoint.lat, windAnchorPoint.lon, lowDataMode, syncWind]);
+
+  useEffect(() => {
+    void syncRegionalWind(regionalWindSamplePoints, lowDataMode, false);
+  }, [regionalWindSamplePoints, lowDataMode, syncRegionalWind]);
 
   // Run physics simulation reactively
   const simulationResult = useMemo(
@@ -291,6 +369,7 @@ export default function App() {
         meteor,
         supervolcano,
         wind,
+        regionalWindField,
         elapsedHours,
         activeHostileScenario,
       }),
@@ -303,6 +382,7 @@ export default function App() {
       meteor,
       supervolcano,
       wind,
+      regionalWindField,
       elapsedHours,
       activeHostileScenario,
     ]
@@ -310,6 +390,15 @@ export default function App() {
 
   const focusMap = useCallback((point: GeoPoint, zoom = 6.5) => {
     setMapFocusTrigger({ point, zoom, nonce: Date.now() });
+  }, []);
+
+  const handleMapPanRegion = useCallback((pt: GeoPoint) => {
+    setMapViewCenter((prev) => {
+      if (prev && Math.hypot(prev.lat - pt.lat, prev.lon - pt.lon) < 5) {
+        return prev;
+      }
+      return pt;
+    });
   }, []);
 
   const handleTestOceanImpact = useCallback(() => {
@@ -397,13 +486,28 @@ export default function App() {
   }, [activeHostileScenario, focusMap]);
 
   const handleSelectCity = (city: GlobalCity) => {
-    // Place user slightly in metro suburbs (~14 km out) so nearby-city modeling shows rich evacuation/fallout dynamics
-    const suburbanPt: GeoPoint = {
-      lat: +(city.lat + 0.11).toFixed(4),
-      lon: +(city.lon - 0.12).toFixed(4),
-    };
+    // Place user in nearby metro suburbs (~14 km out) on verified land so coastal European cities stay ashore
+    const offsets: Array<[number, number]> = [
+      [0.11, -0.12],
+      [0.11, 0.12],
+      [-0.11, -0.12],
+      [-0.11, 0.12],
+      [0.04, 0.0],
+    ];
+    let suburbanPt: GeoPoint = { lat: city.lat, lon: city.lon };
+    for (const [dLat, dLon] of offsets) {
+      const cand: GeoPoint = {
+        lat: +(city.lat + dLat).toFixed(4),
+        lon: +(city.lon + dLon).toFixed(4),
+      };
+      if (isPointOnLand(cand)) {
+        suburbanPt = cand;
+        break;
+      }
+    }
     setUserPoint(suburbanPt);
     setCustomGroundZero(null);
+    setMapViewCenter(null);
     setLocationError(null);
     focusMap({ lat: city.lat, lon: city.lon }, 6.8);
   };
@@ -458,8 +562,20 @@ export default function App() {
     setActiveHostileScenarioId(null);
     setCustomGroundZero(pt);
     setCustomGroundZeroLabel(null);
-    if (mode === 'nuclear') {
-      setNuclear((prev) => ({ ...prev, targetAnchor: 'custom-pin' }));
+    setMapViewCenter(pt);
+    if (mode === 'supervolcano') {
+      setMode('nuclear');
+      setNuclear((prev) => ({
+        ...prev,
+        scenarioId: prev.scenarioId === 'direct-local' ? 'nearest-city' : prev.scenarioId,
+        targetAnchor: 'custom-pin',
+      }));
+    } else if (mode === 'nuclear') {
+      setNuclear((prev) => ({
+        ...prev,
+        scenarioId: prev.scenarioId === 'direct-local' ? 'nearest-city' : prev.scenarioId,
+        targetAnchor: 'custom-pin',
+      }));
     } else if (mode === 'meteor') {
       setMeteor((prev) => ({ ...prev, targetAnchor: 'custom-pin' }));
     }
@@ -486,89 +602,6 @@ export default function App() {
       focusMap(simulationResult.groundZero, nuclear.yieldKt >= 5000 ? 6.5 : 10);
     }
   };
-
-  const handleSelectSeoPreset = useCallback(
-    (presetId: SeoPresetId) => {
-      setActiveHostileScenarioId(null);
-      if (typeof window !== 'undefined') {
-        const nextUrl = `${window.location.pathname}?preset=${presetId}`;
-        window.history.replaceState(null, '', nextUrl);
-      }
-
-      if (presetId === 'nyc-nuclear') {
-        const nyc = { lat: 40.7128, lon: -74.006 };
-        setMode('nuclear');
-        setActiveSection('direct-hit');
-        setUserPoint({ lat: 40.86, lon: -74.22 });
-        setCustomGroundZero(nyc);
-        setCustomGroundZeroLabel('New York City — 800 kt Direct HIT');
-        setNuclear({
-          scenarioId: 'nearest-city',
-          yieldKt: 800,
-          burstType: 'surface',
-          targetAnchor: 'custom-pin',
-        });
-        focusMap(nyc, 9);
-      } else if (presetId === 'yellowstone-supervolcano') {
-        const ys = SUPERVOLCANO_SITES.find((s) => s.id === 'yellowstone') ?? SUPERVOLCANO_SITES[0];
-        setMode('supervolcano');
-        setActiveSection('command');
-        setCustomGroundZero(null);
-        setCustomGroundZeroLabel(null);
-        setSupervolcano({
-          siteId: ys.id,
-          vei: ys.vei,
-          ashVolumeKm3: ys.ashVolumeKm3,
-        });
-        focusMap({ lat: ys.lat, lon: ys.lon }, 4.2);
-      } else if (presetId === 'atlantic-tsunami') {
-        const atlanticTarget = { lat: 38.9, lon: -71.2 };
-        setMode('meteor');
-        setActiveSection('command');
-        setUserPoint({ lat: 40.7128, lon: -74.006 });
-        setCustomGroundZero(atlanticTarget);
-        setCustomGroundZeroLabel('North Atlantic Ocean — Asteroid Impact');
-        setMeteor({
-          presetId: 'regional-tsunami',
-          diameterM: 500,
-          velocityKmS: 20,
-          angleDeg: 45,
-          composition: 'dense-rock',
-          targetAnchor: 'custom-pin',
-        });
-        focusMap(atlanticTarget, 5.2);
-      } else if (presetId === 'shelter-calculator') {
-        setMode('nuclear');
-        setActiveSection('evacuation');
-      }
-    },
-    [focusMap]
-  );
-
-  // Hydrate initial ?preset=... landing URL on first load
-  useEffect(() => {
-    if (initialUrl?.preset) {
-      handleSelectSeoPreset(initialUrl.preset);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Keep browser document title aligned with active view/scenario for SEO & tab clarity
-  useEffect(() => {
-    if (activeSection === 'direct-hit') {
-      document.title = 'Direct HIT Warhead Simulator – We Are All Screwed';
-    } else if (activeSection === 'evacuation') {
-      document.title = 'Shelter PF & Evacuation Planner – We Are All Screwed';
-    } else if (activeSection === 'scenarios') {
-      document.title = 'Hostile Attack & Retaliation Scenarios – We Are All Screwed';
-    } else if (mode === 'supervolcano') {
-      document.title = 'Supervolcano Ash & Eruption Simulator – We Are All Screwed';
-    } else if (mode === 'meteor') {
-      document.title = 'Meteor & Ocean Tsunami Impact Simulator – We Are All Screwed';
-    } else {
-      document.title = 'We Are All Screwed – Nuclear Fallout & Catastrophe Simulator';
-    }
-  }, [activeSection, mode]);
 
   const navItems: Array<{ id: ActiveSection; label: string }> = [
     { id: 'command', label: 'Command Map' },
@@ -702,7 +735,10 @@ export default function App() {
             wind={wind}
             lowDataMode={lowDataMode}
             onToggleLowData={() => setLowDataMode((v) => !v)}
-            onRefreshLiveWind={() => syncWind(userPoint, false)}
+            onRefreshLiveWind={() => {
+              void syncWind(windAnchorPoint, false, true);
+              void syncRegionalWind(regionalWindSamplePoints, false, true);
+            }}
             onManualWindChange={(dirDeg, speedKmh) =>
               setWind((prev) => ({
                 ...prev,
@@ -719,12 +755,12 @@ export default function App() {
 
         {/* Center/Right Tactical Viewport & Telemetry Panels */}
         <div className="flex-1 min-w-0 flex flex-col gap-3">
-          {/* Mission Context Bar (semantic H1 + unboxed metadata + Share Result action) */}
+          {/* Mission Context Bar (unboxed metadata + Share Result action) */}
           <div className="bg-[#0B0F18] border border-[#1F2A3C] px-4 py-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 text-slate-300">
-              <h1 className="font-semibold text-slate-100 text-xs sm:text-sm">
+              <span className="font-semibold text-slate-100">
                 {simulationResult.groundZeroLabel}
-              </h1>
+              </span>
               <span className="text-slate-600" aria-hidden="true">
                 ·
               </span>
@@ -771,6 +807,7 @@ export default function App() {
               <TacticalMap
                 result={simulationResult}
                 wind={wind}
+                regionalWindField={regionalWindField}
                 elapsedHours={elapsedHours}
                 lowDataMode={lowDataMode}
                 isOnline={isOnline}
@@ -780,6 +817,7 @@ export default function App() {
                   setLocationError(null);
                 }}
                 onSetCustomGroundZero={handleSetCustomGroundZero}
+                onMapPanRegion={handleMapPanRegion}
                 mapFocusTrigger={mapFocusTrigger}
               />
             </div>
@@ -857,7 +895,10 @@ export default function App() {
       </main>
 
       {/* Methodology FAQ & Straight-Talk Safety Disclaimer */}
-      <MethodologyDisclaimer onSelectPreset={handleSelectSeoPreset} />
+      <MethodologyDisclaimer />
+
+      {/* Community Contributions & Bug-Spotting Credits */}
+      <ContributionsSection />
 
       {/* Minimal Utility Footer */}
       <footer className="border-t border-[#1F2A3C] bg-[#0B0F18] px-4 lg:px-6 py-3">
@@ -872,6 +913,13 @@ export default function App() {
               className="text-cyan-300 hover:text-cyan-200 underline underline-offset-2 transition-colors"
             >
               FAQ &amp; Disclaimer
+            </a>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <a
+              href="#contributions"
+              className="text-cyan-300 hover:text-cyan-200 underline underline-offset-2 transition-colors"
+            >
+              Contributions
             </a>
           </div>
           <a

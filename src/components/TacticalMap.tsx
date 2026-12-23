@@ -9,7 +9,7 @@ import {
 } from 'd3-geo';
 import { feature, mesh } from 'topojson-client';
 import type { Topology, GeometryCollection } from 'topojson-specification';
-import type { GeoPermissibleObjects } from 'd3-geo';
+import worldAtlas50m from 'world-atlas/countries-50m.json';
 import {
   Crosshair,
   Globe,
@@ -25,7 +25,7 @@ import {
   Satellite,
   Target,
 } from 'lucide-react';
-import { GeoPoint, SimulationResult, WindVector } from '../types/simulation';
+import { GeoPoint, RegionalWindNode, SimulationResult, WindVector } from '../types/simulation';
 import { GLOBAL_CITIES, SUPERVOLCANO_SITES } from '../data/globalData';
 import {
   bearingToCompass,
@@ -33,22 +33,25 @@ import {
   destinationPoint,
   haversineKm,
 } from '../engine/physics';
+import { sampleWindFieldAtPoint } from '../services/windService';
 
 interface TacticalMapProps {
   result: SimulationResult;
   wind: WindVector;
+  regionalWindField?: RegionalWindNode[];
   elapsedHours: number;
   lowDataMode?: boolean;
   isOnline?: boolean;
   onElapsedHoursChange?: (hrs: number) => void;
   onSetUserPoint: (pt: GeoPoint) => void;
   onSetCustomGroundZero: (pt: GeoPoint) => void;
+  onMapPanRegion?: (center: GeoPoint) => void;
   mapFocusTrigger: { point: GeoPoint; zoom: number; nonce: number } | null;
 }
 
 type MapClickMode = 'pan' | 'set-user' | 'set-target';
 type ProjectionMode = '2d' | '3d';
-type BaseMapStyle = 'vector' | 'dark-streets' | 'satellite';
+type BaseMapStyle = 'vector' | 'satellite';
 
 interface WindParticle {
   x: number;
@@ -64,11 +67,6 @@ interface PlumeEmber {
   speed: number;
   size: number;
 }
-
-let cachedWorldAtlas: {
-  land: GeoPermissibleObjects;
-  borders: GeoPermissibleObjects;
-} | null = null;
 
 const EARTH_DEG_PER_KM = 1 / 111.32;
 
@@ -105,14 +103,10 @@ function tileYToLat(y: number, z: number): number {
   return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
 }
 
-function getTileUrl(style: BaseMapStyle, z: number, x: number, y: number): string {
+function getTileUrl(_style: BaseMapStyle, z: number, x: number, y: number): string {
   const n = Math.pow(2, z);
   const wx = ((x % n) + n) % n;
-  if (style === 'satellite') {
-    return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${wx}`;
-  }
-  const sub = ['a', 'b', 'c', 'd'][Math.abs(wx + y) % 4];
-  return `https://${sub}.basemaps.cartocdn.com/dark_all/${z}/${wx}/${y}@2x.png`;
+  return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${wx}`;
 }
 
 // Procedural deep-space starfield for 3D orbital globe backdrop
@@ -126,12 +120,14 @@ const STARFIELD = Array.from({ length: 130 }, (_, i) => ({
 export const TacticalMap: React.FC<TacticalMapProps> = ({
   result,
   wind,
+  regionalWindField = [],
   elapsedHours,
   lowDataMode = false,
   isOnline = true,
   onElapsedHoursChange,
   onSetUserPoint,
   onSetCustomGroundZero,
+  onMapPanRegion,
   mapFocusTrigger,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -143,7 +139,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
   const [zoom, setZoom] = useState<number>(6.2);
   const [clickMode, setClickMode] = useState<MapClickMode>('pan');
   const [projectionMode, setProjectionMode] = useState<ProjectionMode>('2d');
-  // Default to zero-error high-res 50m Offline Vector with Bathymetry + City Lights; Streets & Satellite are 1-click opt-in
+  // Default to zero-error high-res 50m Offline Vector with Bathymetry + City Lights; Satellite is 1-click opt-in
   const [baseStyle, setBaseStyle] = useState<BaseMapStyle>('vector');
 
   const [showBlast, setShowBlast] = useState(true);
@@ -165,53 +161,23 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     distKm: number;
   } | null>(null);
 
-  // Bounded in-memory raster tile cache (only used when user explicitly selects Streets or Satellite)
+  // Bounded in-memory raster tile cache (only used when user explicitly selects Satellite)
   const tileCacheRef = useRef<Map<string, HTMLImageElement | 'loading' | 'error'>>(new Map());
 
   const activeBaseStyle: BaseMapStyle =
     projectionMode === '3d' || lowDataMode || !isOnline ? 'vector' : baseStyle;
 
-  // Lazy-load high-resolution 50m offline TopoJSON in its own split chunk (faster initial paint / Core Web Vitals)
-  const graticule = useMemo(() => geoGraticule10(), []);
-  const [worldAtlasData, setWorldAtlasData] = useState<{
-    land: GeoPermissibleObjects | null;
-    borders: GeoPermissibleObjects | null;
-  }>(() => cachedWorldAtlas ?? { land: null, borders: null });
-
-  useEffect(() => {
-    if (cachedWorldAtlas) return;
-    let cancelled = false;
-    import('world-atlas/countries-50m.json')
-      .then((mod) => {
-        const topo = (mod.default ?? mod) as unknown as Topology<{
-          countries: GeometryCollection;
-          land: GeometryCollection;
-        }>;
-        const decoded = {
-          land: feature(topo, topo.objects.land) as unknown as GeoPermissibleObjects,
-          borders: mesh(topo, topo.objects.countries, (a, b) => a !== b) as unknown as GeoPermissibleObjects,
-        };
-        cachedWorldAtlas = decoded;
-        if (!cancelled) {
-          setWorldAtlasData(decoded);
-        }
-      })
-      .catch(() => {
-        // Fallback keeps graticule and city/blast overlays functional
-      });
-    return () => {
-      cancelled = true;
-    };
+  // Decode high-resolution 50m offline TopoJSON once
+  const worldGeo = useMemo(() => {
+    const topo = worldAtlas50m as unknown as Topology<{
+      countries: GeometryCollection;
+      land: GeometryCollection;
+    }>;
+    const land = feature(topo, topo.objects.land);
+    const borders = mesh(topo, topo.objects.countries, (a, b) => a !== b);
+    const graticule = geoGraticule10();
+    return { land, borders, graticule };
   }, []);
-
-  const worldGeo = useMemo(
-    () => ({
-      land: worldAtlasData.land,
-      borders: worldAtlasData.borders,
-      graticule,
-    }),
-    [worldAtlasData, graticule]
-  );
 
   // Respond to external focus requests
   useEffect(() => {
@@ -220,6 +186,15 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
       setZoom(mapFocusTrigger.zoom);
     }
   }, [mapFocusTrigger]);
+
+  // Debounce viewport region changes so panning to another continent refreshes the live regional wind field
+  useEffect(() => {
+    if (!onMapPanRegion) return;
+    const timer = window.setTimeout(() => {
+      onMapPanRegion({ lat: +center.lat.toFixed(2), lon: +center.lon.toFixed(2) });
+    }, 550);
+    return () => window.clearTimeout(timer);
+  }, [center.lat, center.lon, onMapPanRegion]);
 
   // Measure responsive container
   useEffect(() => {
@@ -359,57 +334,53 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     bctx.lineWidth = 0.65;
     bctx.stroke();
 
-    // Bathymetric continental shelf glow & landmasses (once lazy 50m atlas chunk loads)
-    if (worldGeo.land) {
+    // Bathymetric continental shelf glow around 50m coastlines
+    bctx.beginPath();
+    path(worldGeo.land);
+    bctx.lineJoin = 'round';
+    bctx.strokeStyle = 'rgba(14, 165, 233, 0.16)';
+    bctx.lineWidth = projectionMode === '3d' ? 5 : 7;
+    bctx.stroke();
+    bctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
+    bctx.lineWidth = 2.4;
+    bctx.stroke();
+
+    // Rich dark-emerald-slate landmass gradient
+    const landGrad = bctx.createLinearGradient(0, 0, size.width, size.height);
+    landGrad.addColorStop(0, '#192942');
+    landGrad.addColorStop(0.5, '#132035');
+    landGrad.addColorStop(1, '#0E1729');
+    bctx.fillStyle = landGrad;
+    bctx.fill();
+
+    // Illuminated coastline edge
+    bctx.strokeStyle = 'rgba(103, 185, 235, 0.52)';
+    bctx.lineWidth = 0.95;
+    bctx.stroke();
+
+    // Subtle topographic hatch clipped inside land (gives crisp radar terrain texture)
+    if (projectionMode === '2d' && activeBaseStyle === 'vector') {
+      bctx.save();
       bctx.beginPath();
       path(worldGeo.land);
-      bctx.lineJoin = 'round';
-      bctx.strokeStyle = 'rgba(14, 165, 233, 0.16)';
-      bctx.lineWidth = projectionMode === '3d' ? 5 : 7;
-      bctx.stroke();
-      bctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
-      bctx.lineWidth = 2.4;
-      bctx.stroke();
-
-      // Rich dark-emerald-slate landmass gradient
-      const landGrad = bctx.createLinearGradient(0, 0, size.width, size.height);
-      landGrad.addColorStop(0, '#192942');
-      landGrad.addColorStop(0.5, '#132035');
-      landGrad.addColorStop(1, '#0E1729');
-      bctx.fillStyle = landGrad;
-      bctx.fill();
-
-      // Illuminated coastline edge
-      bctx.strokeStyle = 'rgba(103, 185, 235, 0.52)';
-      bctx.lineWidth = 0.95;
-      bctx.stroke();
-
-      // Subtle topographic hatch clipped inside land (gives crisp radar terrain texture)
-      if (projectionMode === '2d' && activeBaseStyle === 'vector') {
-        bctx.save();
+      bctx.clip();
+      bctx.strokeStyle = 'rgba(148, 163, 184, 0.045)';
+      bctx.lineWidth = 1;
+      for (let x = -size.height; x < size.width + size.height; x += 28) {
         bctx.beginPath();
-        path(worldGeo.land);
-        bctx.clip();
-        bctx.strokeStyle = 'rgba(148, 163, 184, 0.045)';
-        bctx.lineWidth = 1;
-        for (let x = -size.height; x < size.width + size.height; x += 28) {
-          bctx.beginPath();
-          bctx.moveTo(x, 0);
-          bctx.lineTo(x + size.height * 0.5, size.height);
-          bctx.stroke();
-        }
-        bctx.restore();
+        bctx.moveTo(x, 0);
+        bctx.lineTo(x + size.height * 0.5, size.height);
+        bctx.stroke();
       }
+      bctx.restore();
     }
 
     // 50m Country borders
-    if (worldGeo.borders) {
-      bctx.beginPath();
-      path(worldGeo.borders);
-      bctx.strokeStyle = 'rgba(88, 126, 171, 0.48)';
-      bctx.lineWidth = 0.75;
-      bctx.stroke();
-    }
+    bctx.beginPath();
+    path(worldGeo.borders);
+    bctx.strokeStyle = 'rgba(88, 126, 171, 0.48)';
+    bctx.lineWidth = 0.75;
+    bctx.stroke();
 
     // NASA Black Marble City Night-Light Blooms
     if (activeBaseStyle === 'vector') {
@@ -452,7 +423,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
   const particlesRef = useRef<WindParticle[]>([]);
   const embersRef = useRef<PlumeEmber[]>([]);
   useEffect(() => {
-    const count = 84;
+    const count = 120;
     const arr: WindParticle[] = [];
     for (let i = 0; i < count; i++) {
       arr.push({
@@ -682,18 +653,34 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         ctx.clip();
       }
 
-      // 2. Animated Jet-Stream Wind Streamlines (2D Mode)
+      // 2. Spatially Varying Live Wind Streamlines (2D Mode)
       if (showWind && projectionMode === '2d') {
-        const rad = ((result.downwindBearingDeg - 90) * Math.PI) / 180;
-        const speedPx = Math.min(2.6, Math.max(0.6, wind.jetSpeedKmh / 44));
-        const vx = Math.cos(rad) * speedPx;
-        const vy = Math.sin(rad) * speedPx;
+        const defaultRad = ((result.downwindBearingDeg - 90) * Math.PI) / 180;
+        const defaultSpeedPx = Math.min(2.6, Math.max(0.6, wind.jetSpeedKmh / 44));
 
         ctx.lineCap = 'round';
         for (const p of particlesRef.current) {
-          const alpha = Math.sin((p.age / p.maxAge) * Math.PI) * 0.36;
-          const tx = p.x - vx * 16 * p.speedMul;
-          const ty = p.y - vy * 16 * p.speedMul;
+          let rad = defaultRad;
+          let speedPx = defaultSpeedPx;
+
+          if (projection.invert) {
+            const inv = projection.invert([p.x, p.y]);
+            if (isFinitePoint(inv) && inv[1] >= -80 && inv[1] <= 80) {
+              const localW = sampleWindFieldAtPoint(
+                { lat: inv[1], lon: inv[0] },
+                regionalWindField,
+                wind
+              );
+              rad = ((localW.downwindBearingDeg - 90) * Math.PI) / 180;
+              speedPx = Math.min(2.8, Math.max(0.55, localW.speedKmh / 42));
+            }
+          }
+
+          const vx = Math.cos(rad) * speedPx;
+          const vy = Math.sin(rad) * speedPx;
+          const alpha = Math.sin((p.age / p.maxAge) * Math.PI) * 0.44;
+          const tx = p.x - vx * 18 * p.speedMul;
+          const ty = p.y - vy * 18 * p.speedMul;
           const wg = ctx.createLinearGradient(tx, ty, p.x, p.y);
           wg.addColorStop(0, 'rgba(34, 211, 238, 0)');
           wg.addColorStop(1, `rgba(56, 189, 248, ${alpha.toFixed(3)})`);
@@ -701,8 +688,22 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           ctx.moveTo(tx, ty);
           ctx.lineTo(p.x, p.y);
           ctx.strokeStyle = wg;
-          ctx.lineWidth = 1.25;
+          ctx.lineWidth = 1.35;
           ctx.stroke();
+
+          // Subtle directional arrowhead at streamline tip so flow direction is unmistakable
+          if (alpha > 0.14) {
+            const headLen = 4.2;
+            const leftAngle = rad + Math.PI * 0.78;
+            const rightAngle = rad - Math.PI * 0.78;
+            ctx.beginPath();
+            ctx.moveTo(p.x + Math.cos(leftAngle) * headLen, p.y + Math.sin(leftAngle) * headLen);
+            ctx.lineTo(p.x, p.y);
+            ctx.lineTo(p.x + Math.cos(rightAngle) * headLen, p.y + Math.sin(rightAngle) * headLen);
+            ctx.strokeStyle = `rgba(125, 211, 252, ${(alpha * 0.9).toFixed(3)})`;
+            ctx.lineWidth = 1.05;
+            ctx.stroke();
+          }
 
           if (!reducedMotion) {
             p.x += vx * p.speedMul;
@@ -723,10 +724,14 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         }
       }
 
-      // 3. Volumetric Fallout / Ash Plume + Drifting Radioactive Embers
+      // 3. Volumetric Fallout / Ash Plume + Drifting Radioactive Embers (Per-Strike Real Local Wind)
       if (showPlume && result.plumeContours.length > 0) {
         const reversedPlumes = [...result.plumeContours].reverse();
         for (const strike of result.strikes) {
+          const strikeDownwind = strike.downwindBearingDeg ?? result.downwindBearingDeg;
+          const strikeSpeedRatio = strike.isPrimary
+            ? 1
+            : Math.pow(Math.max(12, strike.windSpeedKmh ?? wind.jetSpeedKmh) / Math.max(12, wind.jetSpeedKmh), 0.5);
           const strikeScale = strike.isPrimary
             ? 1
             : Math.min(
@@ -735,14 +740,14 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
               );
 
           for (const contour of reversedPlumes) {
-            const activeLen = contour.lengthKm * plumeProgress * strikeScale;
+            const activeLen = contour.lengthKm * plumeProgress * strikeScale * strikeSpeedRatio;
             const activeWid =
               contour.maxWidthKm * Math.min(1, plumeProgress * 1.15) * strikeScale;
             if (activeLen < 1.5) continue;
 
             const polyPts = buildPlumePolygon(
               { lat: strike.lat, lon: strike.lon },
-              result.downwindBearingDeg,
+              strikeDownwind,
               activeLen,
               activeWid,
               36
@@ -766,7 +771,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             const pOrigin = projection([strike.lon, strike.lat]);
             const pTipGeo = destinationPoint(
               { lat: strike.lat, lon: strike.lon },
-              result.downwindBearingDeg,
+              strikeDownwind,
               activeLen
             );
             const pTip = projection([pTipGeo.lon, pTipGeo.lat]);
@@ -1393,6 +1398,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     activeBaseStyle,
     result,
     wind,
+    regionalWindField,
     plumeProgress,
     showBlast,
     showPlume,
@@ -1629,7 +1635,6 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             {(
               [
                 { id: 'vector', label: 'Tactical' },
-                { id: 'dark-streets', label: 'Streets' },
                 { id: 'satellite', label: 'Satellite' },
               ] as Array<{ id: BaseMapStyle; label: string }>
             ).map((opt) => (
@@ -1743,8 +1748,8 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           {projectionMode === '2d' && !lowDataMode && isOnline && (
             <div className="pt-2 border-t border-[#1E2D45] sm:hidden space-y-1">
               <div className="text-[11px] font-mono text-slate-400">Map Imagery</div>
-              <div className="grid grid-cols-3 gap-1">
-                {(['vector', 'dark-streets', 'satellite'] as BaseMapStyle[]).map((st) => (
+              <div className="grid grid-cols-2 gap-1">
+                {(['vector', 'satellite'] as BaseMapStyle[]).map((st) => (
                   <button
                     key={st}
                     type="button"
@@ -1755,7 +1760,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                         : 'text-slate-400 border-[#1E2D45]'
                     }`}
                   >
-                    {st === 'vector' ? 'Tactical' : st === 'dark-streets' ? 'Streets' : 'Sat'}
+                    {st === 'vector' ? 'Tactical' : 'Satellite'}
                   </button>
                 ))}
               </div>

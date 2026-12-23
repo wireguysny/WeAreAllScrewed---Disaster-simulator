@@ -75,6 +75,15 @@ export interface WindVector {
   bytesUsed: number;
 }
 
+export interface RegionalWindNode {
+  lat: number;
+  lon: number;
+  surfaceSpeedKmh: number;
+  surfaceDirDeg: number;
+  jetSpeedKmh: number;
+  jetDirDeg: number; // meteorological FROM bearing (0..359)
+}
+
 export interface NuclearConfig {
   scenarioId: NuclearScenarioId;
   yieldKt: number;
@@ -127,6 +136,8 @@ export interface StrikeNode {
   burstType: BurstType;
   isPrimary: boolean;
   targetType: string;
+  downwindBearingDeg?: number;
+  windSpeedKmh?: number;
 }
 
 export interface ResponseNode {

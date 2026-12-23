@@ -13,6 +13,7 @@ import {
   MeteorConfig,
   NuclearConfig,
   RefugeRecommendation,
+  RegionalWindNode,
   ResponseNode,
   ShelterType,
   SimulationResult,
@@ -27,6 +28,7 @@ import {
   SUPERVOLCANO_SITES,
   getCountryDoctrine,
 } from '../data/globalData';
+import { sampleWindFieldAtPoint } from '../services/windService';
 
 const LAND_GEO = (() => {
   const topo = worldAtlas as unknown as Topology<{ land: GeometryCollection }>;
@@ -333,138 +335,372 @@ function computeZoneCasualties(
   return { deaths, injuries, displaced, affected };
 }
 
+function evaluatePointHazardExposure(
+  pt: GeoPoint,
+  strikes: StrikeNode[],
+  plumeContours: FalloutPlumeContour[],
+  downwindBearingDeg: number,
+  outerHazardRadiusKm: number
+): { maxPlumeExposure: number; minStrikeDistKm: number; insideBlast: boolean } {
+  let maxPlumeExposure = 0;
+  let minStrikeDistKm = Infinity;
+  let insideBlast = false;
+  const outerPlume = plumeContours[plumeContours.length - 1] ?? null;
+
+  for (const strike of strikes) {
+    const strikePt = { lat: strike.lat, lon: strike.lon };
+    const dist = haversineKm(strikePt, pt);
+    if (dist < minStrikeDistKm) minStrikeDistKm = dist;
+    const strikeBlastRadius =
+      outerHazardRadiusKm * Math.min(1.2, Math.max(0.4, Math.cbrt(Math.max(10, strike.yieldKt) / 800)));
+    if (dist < Math.max(12, strikeBlastRadius * 1.15)) {
+      insideBlast = true;
+    }
+    if (outerPlume && outerPlume.lengthKm > 5) {
+      const scale = Math.min(1.2, Math.max(0.45, Math.pow(Math.max(10, strike.yieldKt) / 800, 0.35)));
+      const strikeDownwind = strike.downwindBearingDeg ?? downwindBearingDeg;
+      const ev = evaluatePointInPlume(
+        strikePt,
+        pt,
+        strikeDownwind,
+        outerPlume.lengthKm * scale,
+        outerPlume.maxWidthKm * scale
+      );
+      if (ev.normalizedExposure > maxPlumeExposure) {
+        maxPlumeExposure = ev.normalizedExposure;
+      }
+    }
+  }
+
+  return { maxPlumeExposure, minStrikeDistKm, insideBlast };
+}
+
 function buildEvacuationAndRefuges(
   userPoint: GeoPoint,
   groundZero: GeoPoint,
   downwindBearingDeg: number,
   nearestCity: GlobalCity,
   outerHazardRadiusKm: number,
-  plumeLengthKm: number
+  plumeLengthKm: number,
+  strikes: StrikeNode[],
+  plumeContours: FalloutPlumeContour[]
 ): {
   evacuationAzimuthDeg: number;
   waypoints: GeoPoint[];
   refuges: RefugeRecommendation[];
 } {
-  // Vector directly away from ground zero
-  const distToGZ = haversineKm(userPoint, groundZero);
+  const rawDistToGZ = haversineKm(userPoint, groundZero);
+  // If the user drops an impact far from their saved home pin (> 300 km, e.g. exploring another city/country),
+  // compute safe locations & evacuation routes around the active impact zone instead of leaving them stranded at the old home pin.
+  const isRemoteImpact = rawDistToGZ > 300;
+  const evacOrigin: GeoPoint = isRemoteImpact ? groundZero : userPoint;
+  const evacNearestCity: GlobalCity = isRemoteImpact
+    ? findNearestCity(groundZero).city
+    : nearestCity;
+  const distToGZ = isRemoteImpact ? 0 : rawDistToGZ;
+  const bearingTowardGZ = distToGZ > 0.5 ? initialBearingDeg(evacOrigin, groundZero) : null;
   const awayFromGZ =
-    distToGZ < 0.2
-      ? (downwindBearingDeg + 180) % 360 // move straight upwind if right on GZ
-      : initialBearingDeg(groundZero, userPoint);
-
-  // Choose perpendicular crosswind escape bearing that maximizes angle away from downwind plume axis
-  const perpA = (downwindBearingDeg + 90) % 360;
-  const perpB = (downwindBearingDeg + 270) % 360;
-  const upwind = (downwindBearingDeg + 180) % 360;
+    distToGZ < 0.5
+      ? (downwindBearingDeg + 180) % 360
+      : initialBearingDeg(groundZero, evacOrigin);
 
   const angleDiff = (a: number, b: number) => {
     const d = Math.abs(a - b) % 360;
     return d > 180 ? 360 - d : d;
   };
 
-  // Pick candidate direction that avoids both GZ and the downwind plume cone
-  const candidates = [perpA, perpB, upwind, awayFromGZ];
-  let bestAzimuth = upwind;
+  const safeDistanceKm = Math.max(
+    42,
+    Math.min(220, Math.max(outerHazardRadiusKm * 1.65, plumeLengthKm * 0.28))
+  );
+
+  // Full 36-direction compass sweep (every 10°):
+  // - NEVER route back toward Ground Zero when user is outside GZ
+  // - NEVER route into the active downwind fallout plume cone
+  // - Strongly prefer staying on LAND (prevents routing coastal European cities into the sea)
+  let bestAzimuth = (downwindBearingDeg + 90) % 360;
   let bestScore = -Infinity;
 
-  for (const cand of candidates) {
-    const awayFromPlume = angleDiff(cand, downwindBearingDeg); // want >= 85°
-    const awayFromTarget = distToGZ > 1 ? 180 - angleDiff(cand, awayFromGZ) : 90;
-    const score = awayFromPlume * 1.45 + awayFromTarget * 0.8;
+  for (let cand = 0; cand < 360; cand += 10) {
+    const awayFromPlume = angleDiff(cand, downwindBearingDeg); // 0° = straight into plume, 90° = crosswind, 180° = upwind
+    let score = 0;
+
+    // 1. Strongly reward moving perpendicular (crosswind) or upwind, and penalize moving downwind (< 70° off plume)
+    if (awayFromPlume < 55) {
+      score -= 420 + (55 - awayFromPlume) * 6;
+    } else if (awayFromPlume < 85) {
+      score += awayFromPlume * 1.1;
+    } else {
+      // Crosswind (90°) and upwind (135°–180°) are both safe; cap bonus so upwind doesn't override GZ avoidance
+      score += 110 + Math.min(45, (awayFromPlume - 85) * 0.5);
+    }
+
+    // 2. CRITICAL SAFETY RULE: Never route a downwind observer back toward Ground Zero!
+    if (bearingTowardGZ !== null && distToGZ > 1.5) {
+      const towardDiff = angleDiff(cand, bearingTowardGZ);
+      if (towardDiff < 60) {
+        score -= 650 + (60 - towardDiff) * 8;
+      } else if (towardDiff < 85) {
+        score -= (85 - towardDiff) * 3.5;
+      } else {
+        score += (180 - angleDiff(cand, awayFromGZ)) * 0.65;
+      }
+    }
+
+    // 3. Evaluate 4 progressive waypoints along this bearing for land, blast clearance, and plume clearance
+    const sampleFractions = [0.25, 0.5, 0.78, 1.0];
+    let landHits = 0;
+    for (const f of sampleFractions) {
+      const wp = destinationPoint(evacOrigin, cand, safeDistanceKm * f);
+      const onLand = isPointOnLand(wp);
+      if (onLand) {
+        landHits += 1;
+        score += 55;
+      } else {
+        score -= 220;
+      }
+
+      const haz = evaluatePointHazardExposure(
+        wp,
+        strikes,
+        plumeContours,
+        downwindBearingDeg,
+        outerHazardRadiusKm
+      );
+      if (haz.insideBlast) {
+        score -= 480;
+      }
+      if (haz.maxPlumeExposure > 0.015) {
+        score -= 360 * (0.4 + haz.maxPlumeExposure);
+      }
+      // Reward waypoints that strictly increase distance from Ground Zero
+      if (distToGZ > 1.5 && haversineKm(groundZero, wp) < distToGZ) {
+        score -= 240;
+      }
+    }
+
+    if (landHits === sampleFractions.length) {
+      score += 80;
+    }
+
     if (score > bestScore) {
       bestScore = score;
       bestAzimuth = cand;
     }
   }
 
-  const safeDistanceKm = Math.max(38, Math.min(260, Math.max(outerHazardRadiusKm * 1.55, plumeLengthKm * 0.32)));
+  // Helper: find a strictly land-verified, blast-free, plume-free point near (bearing, dist),
+  // stepping inward on narrow islands/peninsulas (UK, Greece, Italy, Japan) so points never land in water.
+  const findVerifiedLandTarget = (
+    baseBearing: number,
+    desiredDistKm: number,
+    angleOffsets: number[],
+    enforceGzAvoidance: boolean
+  ): { point: GeoPoint; bearing: number; distKm: number } => {
+    const distMultipliers = [1.0, 0.82, 0.65, 0.48, 0.34, 0.22];
+    for (const mult of distMultipliers) {
+      const testDist = Math.max(16, Math.round(desiredDistKm * mult));
+      for (const off of angleOffsets) {
+        const testBearing = (baseBearing + off + 360) % 360;
+        if (
+          enforceGzAvoidance &&
+          bearingTowardGZ !== null &&
+          distToGZ > 2 &&
+          angleDiff(testBearing, bearingTowardGZ) < 50
+        ) {
+          continue;
+        }
+        const testPt = destinationPoint(evacOrigin, testBearing, testDist);
+        const haz = evaluatePointHazardExposure(
+          testPt,
+          strikes,
+          plumeContours,
+          downwindBearingDeg,
+          outerHazardRadiusKm
+        );
+        if (isPointOnLand(testPt) && !haz.insideBlast && haz.maxPlumeExposure < 0.02) {
+          return { point: testPt, bearing: testBearing, distKm: testDist };
+        }
+      }
+    }
+    // Last-resort fallback: keep on land even if plume is broad (supervolcano)
+    for (const mult of distMultipliers) {
+      const testDist = Math.max(16, Math.round(desiredDistKm * mult));
+      for (const off of [0, 20, -20, 40, -40, 60, -60]) {
+        const testBearing = (baseBearing + off + 360) % 360;
+        const testPt = destinationPoint(evacOrigin, testBearing, testDist);
+        if (isPointOnLand(testPt)) {
+          return { point: testPt, bearing: testBearing, distKm: testDist };
+        }
+      }
+    }
+    return {
+      point: destinationPoint(evacOrigin, baseBearing, desiredDistKm),
+      bearing: baseBearing,
+      distKm: Math.round(desiredDistKm),
+    };
+  };
 
-  // Generate 4 progressive waypoints along the optimal crosswind/upwind evacuation corridor
-  const waypoints: GeoPoint[] = [
-    userPoint,
-    destinationPoint(userPoint, bestAzimuth, safeDistanceKm * 0.28),
-    destinationPoint(userPoint, (bestAzimuth + 8) % 360, safeDistanceKm * 0.62),
-    destinationPoint(userPoint, (bestAzimuth + 12) % 360, safeDistanceKm),
+  // Build 4 progressive land-aware waypoints along the winning corridor
+  const waypoints: GeoPoint[] = [evacOrigin];
+  for (const frac of [0.28, 0.62, 1.0]) {
+    const targetDist = safeDistanceKm * frac;
+    const resolved = findVerifiedLandTarget(
+      bestAzimuth,
+      targetDist,
+      [0, 15, -15, 30, -30, 45, -45],
+      true
+    );
+    waypoints.push(resolved.point);
+  }
+
+  const sectorRefuges: RefugeRecommendation[] = [];
+  const cityRefuges: RefugeRecommendation[] = [];
+
+  // 1. REAL GEOGRAPHIC SAFE HUBS (using actual true lat/lon from GLOBAL_CITIES, strictly verified safe & clear)
+  const safeCities: Array<{
+    city: GlobalCity;
+    distUser: number;
+    bearingFromUser: number;
+    offPlumeDeg: number;
+    safetyScore: number;
+  }> = [];
+
+  for (const city of GLOBAL_CITIES) {
+    if (city.id === evacNearestCity.id && haversineKm(evacOrigin, { lat: city.lat, lon: city.lon }) < 40) {
+      continue;
+    }
+    const cityPt = { lat: city.lat, lon: city.lon };
+    const distUser = haversineKm(evacOrigin, cityPt);
+    if (distUser < 55 || distUser > 750) continue;
+
+    const destHaz = evaluatePointHazardExposure(
+      cityPt,
+      strikes,
+      plumeContours,
+      downwindBearingDeg,
+      outerHazardRadiusKm
+    );
+    if (destHaz.insideBlast || destHaz.maxPlumeExposure > 0.015) continue;
+
+    // Also verify the route midpoint doesn't cut directly through Ground Zero or the core plume!
+    const bearingFromUser = initialBearingDeg(evacOrigin, cityPt);
+    const midPt = destinationPoint(evacOrigin, bearingFromUser, distUser * 0.5);
+    const midHaz = evaluatePointHazardExposure(
+      midPt,
+      strikes,
+      plumeContours,
+      downwindBearingDeg,
+      outerHazardRadiusKm
+    );
+    if (midHaz.insideBlast || midHaz.maxPlumeExposure > 0.08) continue;
+
+    if (bearingTowardGZ !== null && distToGZ > 2 && angleDiff(bearingFromUser, bearingTowardGZ) < 42) {
+      continue;
+    }
+
+    const bearingFromGZ = initialBearingDeg(groundZero, cityPt);
+    const offPlumeDeg = angleDiff(bearingFromGZ, downwindBearingDeg);
+    if (offPlumeDeg < 60 && plumeLengthKm > 30) continue;
+
+    const safetyScore = Math.min(97, Math.round(78 + (offPlumeDeg / 180) * 16 + (distUser > 140 ? 3 : 0)));
+    safeCities.push({ city, distUser, bearingFromUser, offPlumeDeg, safetyScore });
+  }
+
+  safeCities.sort((a, b) => a.distUser - b.distUser);
+
+  // 2. LAND-VERIFIED CROSSWIND / UPWIND EVACUATION SECTORS (honest compass-based labels, verified on land & plume-free)
+  const sectorConfigs = [
+    {
+      offsetCandidates: [0, 15, -15, 30, -30],
+      distFactor: 0.72,
+      kind: 'Elevated Terrain Corridor' as const,
+      titlePrefix: 'Crosswind Safe Sector',
+      baseScore: 95,
+    },
+    {
+      offsetCandidates: [-25, 25, -40, 40, 0],
+      distFactor: 1.0,
+      kind: 'Upwind Regional Town' as const,
+      titlePrefix: 'Upwind Inland Corridor',
+      baseScore: 91,
+    },
+    {
+      offsetCandidates: [20, -20, 35, -35, 10],
+      distFactor: 0.44,
+      kind: 'Subsurface / Hardened Refuge' as const,
+      titlePrefix: 'Near Crosswind Staging Point',
+      baseScore: 86,
+    },
   ];
 
-  // Build concrete refuge recommendations combining nearestCity's real regional refuges + nearby upwind global cities
-  const refuges: RefugeRecommendation[] = [];
+  sectorConfigs.forEach((cfg, idx) => {
+    const desiredDist = Math.round(Math.max(22, safeDistanceKm * cfg.distFactor));
+    const resolved = findVerifiedLandTarget(
+      bestAzimuth,
+      desiredDist,
+      cfg.offsetCandidates,
+      true
+    );
+    const dist = resolved.distKm;
+    const chosenBearing = resolved.bearing;
+    const chosenDest = resolved.point;
 
-  // 1. Primary upwind regional shelter from bundled regional topography
-  const primaryRefugeNames = nearestCity.nearbyRefuges;
-  const refugeOffsets = [
-    { azOffset: 0, distFactor: 0.75, kind: 'Elevated Terrain Corridor' as const },
-    { azOffset: -24, distFactor: 1.0, kind: 'Upwind Regional Town' as const },
-    { azOffset: 28, distFactor: 0.45, kind: 'Subsurface / Hardened Refuge' as const },
-  ];
-
-  primaryRefugeNames.slice(0, 3).forEach((label, idx) => {
-    const cfg = refugeOffsets[idx];
-    const bearing = (bestAzimuth + cfg.azOffset + 360) % 360;
-    const dist = Math.round(Math.max(18, safeDistanceKm * cfg.distFactor));
-    const dest = destinationPoint(userPoint, bearing, dist);
-    const driveMinutes = Math.round((dist / 52) * 60); // conservative crisis traffic 52 km/h
-    const walkHours = Math.round((dist / 4.2) * 10) / 10;
-
-    refuges.push({
-      id: `refuge-local-${idx}`,
-      name: label,
+    const compass = bearingToCompass(chosenBearing);
+    const offPlume = Math.round(angleDiff(chosenBearing, downwindBearingDeg));
+    sectorRefuges.push({
+      id: `refuge-sector-${idx}`,
+      name: `${cfg.titlePrefix} (${dist} km ${compass})`,
       kind: cfg.kind,
-      lat: dest.lat,
-      lon: dest.lon,
+      lat: chosenDest.lat,
+      lon: chosenDest.lon,
       distanceKm: dist,
-      bearingDeg: Math.round(bearing),
-      compass: bearingToCompass(bearing),
-      driveMinutes,
-      walkHours,
-      safetyScore: idx === 0 ? 94 : idx === 1 ? 89 : 82,
+      bearingDeg: Math.round(chosenBearing),
+      compass,
+      driveMinutes: Math.round((dist / 52) * 60),
+      walkHours: Math.round((dist / 4.2) * 10) / 10,
+      safetyScore: cfg.baseScore,
       rationale:
         idx === 0
-          ? `Crosswind/upwind of active fallout track (${Math.round(angleDiff(bearing, downwindBearingDeg))}° off plume axis) with higher ground elevation.`
+          ? `Verified land corridor ${offPlume}° off the ${bearingToCompass(downwindBearingDeg)} plume axis and moving away from Ground Zero.`
           : idx === 1
-          ? `Outside severe blast & lethal ash zones with highway access away from metropolitan congestion.`
-          : `Closest hardened staging corridor if travel window is short before fallout arrival.`,
+          ? `Outer land-verified sector clear of blast rings and active fallout track for multi-day sheltering.`
+          : `Closest land-verified crosswind staging point if evacuation window before plume arrival is short.`,
     });
   });
 
-  // Also check if another real city in GLOBAL_CITIES is safely upwind within 600 km
-  let bestSafeCity: GlobalCity | null = null;
-  let bestSafeCityDist = Infinity;
-  for (const city of GLOBAL_CITIES) {
-    if (city.id === nearestCity.id) continue;
-    const dUser = haversineKm(userPoint, { lat: city.lat, lon: city.lon });
-    const dGZ = haversineKm(groundZero, { lat: city.lat, lon: city.lon });
-    if (dUser > 75 && dUser < 650 && dGZ > Math.max(outerHazardRadiusKm * 1.3, 80)) {
-      const bFromGZ = initialBearingDeg(groundZero, { lat: city.lat, lon: city.lon });
-      if (angleDiff(bFromGZ, downwindBearingDeg) > 65 && dUser < bestSafeCityDist) {
-        bestSafeCityDist = dUser;
-        bestSafeCity = city;
-      }
-    }
-  }
-
-  if (bestSafeCity) {
-    const b = initialBearingDeg(userPoint, { lat: bestSafeCity.lat, lon: bestSafeCity.lon });
-    refuges.push({
-      id: `refuge-city-${bestSafeCity.id}`,
-      name: `${bestSafeCity.name}, ${bestSafeCity.countryName}`,
+  // Add up to 2 nearest REAL upwind/crosswind cities using their true coordinates
+  safeCities.slice(0, 2).forEach((entry) => {
+    const dist = Math.round(entry.distUser);
+    cityRefuges.push({
+      id: `refuge-city-${entry.city.id}`,
+      name: `${entry.city.name}, ${entry.city.countryName}`,
       kind: 'Rural Safe Sector',
-      lat: bestSafeCity.lat,
-      lon: bestSafeCity.lon,
-      distanceKm: Math.round(bestSafeCityDist),
-      bearingDeg: Math.round(b),
-      compass: bearingToCompass(b),
-      driveMinutes: Math.round((bestSafeCityDist / 65) * 60),
-      walkHours: Math.round((bestSafeCityDist / 4.2) * 10) / 10,
-      safetyScore: 91,
-      rationale: `Major upwind regional staging hub outside direct fallout corridor with medical and supply capacity.`,
+      lat: entry.city.lat,
+      lon: entry.city.lon,
+      distanceKm: dist,
+      bearingDeg: Math.round(entry.bearingFromUser),
+      compass: bearingToCompass(entry.bearingFromUser),
+      driveMinutes: Math.round((dist / 65) * 60),
+      walkHours: Math.round((dist / 4.2) * 10) / 10,
+      safetyScore: entry.safetyScore,
+      rationale: `Verified regional hub ${Math.round(entry.offPlumeDeg)}° off the ${bearingToCompass(downwindBearingDeg)} plume axis with medical and supply capacity.`,
     });
-  }
+  });
+
+  // Prioritize: SAFE 1 = primary crosswind corridor, SAFE 2-3 = nearest verified real safe cities (when available), then backup corridors
+  const finalRefuges = [
+    sectorRefuges[0],
+    ...cityRefuges,
+    ...sectorRefuges.slice(1),
+  ]
+    .filter(Boolean)
+    .slice(0, 4);
 
   return {
     evacuationAzimuthDeg: Math.round(bestAzimuth),
     waypoints,
-    refuges,
+    refuges: finalRefuges,
   };
 }
 
@@ -477,6 +713,7 @@ export function runCatastropheSimulation(params: {
   meteor: MeteorConfig;
   supervolcano: SupervolcanoConfig;
   wind: WindVector;
+  regionalWindField?: RegionalWindNode[];
   elapsedHours: number;
   activeHostileScenario?: HostileAttackScenario | null;
 }): SimulationResult {
@@ -489,6 +726,7 @@ export function runCatastropheSimulation(params: {
     meteor,
     supervolcano,
     wind,
+    regionalWindField = [],
     elapsedHours,
     activeHostileScenario = null,
   } = params;
@@ -762,16 +1000,39 @@ export function runCatastropheSimulation(params: {
       overpressurePsiAtUser = +(Math.max(0, 1 * Math.pow(lightBlast1PsiKm / Math.max(0.1, distPrimary), 1.8))).toFixed(2);
     }
 
-    // Check max fallout dose across all strikes
+    // Assign each strike its own true spatially varying local wind direction & speed
+    strikes = strikes.map((s) => {
+      if (s.isPrimary) {
+        return {
+          ...s,
+          downwindBearingDeg,
+          windSpeedKmh: jetSpeedKmh,
+        };
+      }
+      const localWind = sampleWindFieldAtPoint(
+        { lat: s.lat, lon: s.lon },
+        regionalWindField,
+        wind
+      );
+      return {
+        ...s,
+        downwindBearingDeg: localWind.downwindBearingDeg,
+        windSpeedKmh: localWind.speedKmh,
+      };
+    });
+
+    // Check max fallout dose across all strikes using each strike's local wind vector
     for (const strike of strikes) {
       const sScale = strike.burstType === 'surface' ? 1.0 : 0.16;
       const sFactor = Math.pow(strike.yieldKt / 100, 0.45);
-      const maxLen = 390 * sFactor * windStretch * sScale;
+      const localSpeed = Math.max(12, strike.windSpeedKmh ?? jetSpeedKmh);
+      const localStretch = Math.pow(localSpeed / 40, 0.55);
+      const maxLen = 390 * sFactor * localStretch * sScale;
       const maxWid = 86 * sFactor * sScale;
       const evalPlume = evaluatePointInPlume(
         { lat: strike.lat, lon: strike.lon },
         userPoint,
-        downwindBearingDeg,
+        strike.downwindBearingDeg ?? downwindBearingDeg,
         maxLen,
         maxWid
       );
@@ -1294,7 +1555,9 @@ export function runCatastropheSimulation(params: {
     downwindBearingDeg,
     nearestCity,
     outerHazardRadius,
-    maxPlumeLength
+    maxPlumeLength,
+    strikes,
+    plumeContours
   );
 
   return {

@@ -1,15 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowUpRight, BookOpen, ChevronDown, Compass, ShieldAlert } from 'lucide-react';
-
-export type SeoPresetId =
-  | 'nyc-nuclear'
-  | 'yellowstone-supervolcano'
-  | 'atlantic-tsunami'
-  | 'shelter-calculator';
-
-interface MethodologyDisclaimerProps {
-  onSelectPreset?: (presetId: SeoPresetId) => void;
-}
+import { ChevronDown, ShieldAlert, BookOpen } from 'lucide-react';
 
 interface FaqItem {
   id: string;
@@ -22,7 +12,7 @@ const FAQ_ITEMS: FaqItem[] = [
     id: 'math',
     question: 'Where do these blast rings and fallout numbers actually come from?',
     answer:
-      'No classified intel here — just open-source physics. Nuclear blast and thermal radii use standard Glasstone & Dolan scaling laws, radiation drop-off follows the classic 7-10 decay rule, meteor strikes use Earth Impact kinetic energy and crater scaling equations, and live wind plumes pull 10 m surface and 300 hPa (~9 km / 30,000 ft) upper-level jet stream vectors from Open-Meteo (or offline climate averages if you have no signal).',
+      'No classified intel here — just open-source physics. Nuclear blast and thermal radii use standard Glasstone & Dolan scaling laws, radiation drop-off follows the classic 7-10 decay rule, meteor strikes use Earth Impact kinetic energy and crater scaling equations, and live wind plumes pull 10 m surface and 850/500/300 hPa (~1.5–9 km) fallout-column vectors from Open-Meteo (or offline climate averages if you have no signal).',
   },
   {
     id: 'threshold',
@@ -56,120 +46,15 @@ const FAQ_ITEMS: FaqItem[] = [
   },
 ];
 
-const QUICK_GUIDES = [
-  {
-    title: 'How the 7-10 Fallout Decay Rule Works',
-    body: 'Every time elapsed hours multiply by 7, fallout gamma radiation drops by roughly 90%. At 7 hours it is 10% of the 1-hour peak; at 49 hours (~2 days) it is down to 1%. That is why surviving the first 24–48 hours indoors is everything.',
-  },
-  {
-    title: 'Surface Burst vs. Airburst Warheads',
-    body: 'An airburst detonates high enough that the fireball never touches the ground — maximizing blast and thermal damage across a city while producing much less heavy fallout. A surface burst vaporizes soil and concrete, sending lethal radioactive fallout miles downwind.',
-  },
-  {
-    title: 'Basement vs. Concrete Shelter Protection (PF)',
-    body: 'Mass blocks gamma rays. A standard wood-frame home only cuts exposure roughly in half (PF 2x), a below-grade basement blocks ~90% (PF 10x), and the interior core of a multi-story concrete tower or deep subway blocks 98–99.5% (PF 50x–200x).',
-  },
-];
-
-const POPULAR_SCENARIOS: Array<{
-  id: SeoPresetId;
-  href: string;
-  label: string;
-  detail: string;
-}> = [
-  {
-    id: 'nyc-nuclear',
-    href: '/?preset=nyc-nuclear',
-    label: 'NYC 800 kt Surface Strike',
-    detail: 'Direct HIT fallout & crosswind routes',
-  },
-  {
-    id: 'yellowstone-supervolcano',
-    href: '/?preset=yellowstone-supervolcano',
-    label: 'Yellowstone VEI-8 Eruption',
-    detail: 'Continental ash depth & climate drop',
-  },
-  {
-    id: 'atlantic-tsunami',
-    href: '/?preset=atlantic-tsunami',
-    label: 'Atlantic Asteroid Megatsunami',
-    detail: 'Ocean cavity wave & coastal run-up',
-  },
-  {
-    id: 'shelter-calculator',
-    href: '/?preset=shelter-calculator',
-    label: 'Shelter PF & Go-Bag Planner',
-    detail: 'Indoor dose reduction & offline checklist',
-  },
-];
-
-export const MethodologyDisclaimer: React.FC<MethodologyDisclaimerProps> = ({
-  onSelectPreset,
-}) => {
+export const MethodologyDisclaimer: React.FC = () => {
   const [openId, setOpenId] = useState<string | null>('math');
 
   return (
     <section
       id="methodology-faq"
-      aria-label="Survival Guides, Methodology FAQ and Safety Disclaimer"
-      className="max-w-[1720px] w-full mx-auto px-3 lg:px-4 pb-4 space-y-3"
+      aria-label="Methodology FAQ and Safety Disclaimer"
+      className="max-w-[1720px] w-full mx-auto px-3 lg:px-4 pb-4"
     >
-      {/* Concise High-Intent Survival Physics Guides + Popular Scenario Links */}
-      <div className="bg-[#0B0F18] border border-[#1F2A3C] p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1F2A3C]">
-          <div className="flex items-center gap-2">
-            <Compass className="w-4 h-4 text-cyan-400 shrink-0" />
-            <div>
-              <h2 className="text-sm font-semibold text-slate-100">
-                Quick Survival Physics &amp; Popular Scenarios
-              </h2>
-              <p className="text-xs text-slate-400">
-                The three concepts that matter most in a real event, plus one-click simulations.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {QUICK_GUIDES.map((guide) => (
-            <article
-              key={guide.title}
-              className="bg-[#07090E] border border-[#1F2A3C] p-3 space-y-1.5"
-            >
-              <h3 className="text-xs sm:text-sm font-semibold text-slate-100">
-                {guide.title}
-              </h3>
-              <p className="text-xs text-slate-300 leading-relaxed">{guide.body}</p>
-            </article>
-          ))}
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
-          {POPULAR_SCENARIOS.map((item) => (
-            <a
-              key={item.id}
-              href={item.href}
-              onClick={(e) => {
-                if (onSelectPreset) {
-                  e.preventDefault();
-                  onSelectPreset(item.id);
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }
-              }}
-              className="group bg-[#07090E] border border-[#1F2A3C] hover:border-cyan-500/55 px-3 py-2.5 flex items-center justify-between gap-2 transition-colors"
-            >
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-cyan-200 group-hover:text-cyan-100 truncate">
-                  {item.label}
-                </div>
-                <div className="text-[11px] text-slate-400 truncate">{item.detail}</div>
-              </div>
-              <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-cyan-300 shrink-0" />
-            </a>
-          ))}
-        </div>
-      </div>
-
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
         {/* Left: Short Methodology FAQ */}
         <div className="lg:col-span-7 bg-[#0B0F18] border border-[#1F2A3C] p-4 space-y-3">
@@ -276,7 +161,7 @@ export const MethodologyDisclaimer: React.FC<MethodologyDisclaimerProps> = ({
             >
               Open-Meteo
             </a>
-            <span>(10m &amp; 300 hPa / ~9 km wind) ·</span>
+            <span>(10 m &amp; 850/500/300 hPa fallout column) ·</span>
             <a
               href="https://www.ready.gov/nuclear-explosion"
               target="_blank"

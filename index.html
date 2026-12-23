@@ -116,32 +116,7 @@
     />
   </head>
   <body class="bg-[#07090E] text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
-    <div id="root">
-      <main style="max-width:960px;margin:0 auto;padding:32px 20px;font-family:'IBM Plex Sans',system-ui,sans-serif;color:#e2e8f0;background:#07090e;">
-        <h1 style="font-size:28px;font-weight:700;margin:0 0 12px;color:#f8fafc;">
-          We Are All Screwed – Offline Nuclear Fallout &amp; Catastrophe Simulator
-        </h1>
-        <p style="font-size:15px;line-height:1.6;color:#cbd5e1;margin:0 0 16px;">
-          Free, zero-tracking, low-data offline catastrophe simulator for nuclear strikes, meteor
-          impacts, ocean megatsunamis, and supervolcano eruptions. Uses live Open-Meteo 10 m
-          surface and 300 hPa (~9 km) jet stream winds, Glasstone-Dolan blast scaling, 7-10 fallout
-          decay (0.5 rad/hr exit benchmark), Shelter Protection Factor (PF) calculations, and
-          crosswind evacuation routes.
-        </p>
-        <nav aria-label="Popular catastrophe simulations" style="margin:0 0 20px;">
-          <a href="/?preset=nyc-nuclear" style="color:#67e8f9;margin-right:16px;">NYC 800 kt Nuclear Strike</a>
-          <a href="/?preset=yellowstone-supervolcano" style="color:#67e8f9;margin-right:16px;">Yellowstone VEI-8 Supervolcano</a>
-          <a href="/?preset=atlantic-tsunami" style="color:#67e8f9;margin-right:16px;">Atlantic Asteroid Megatsunami</a>
-          <a href="/?preset=shelter-calculator" style="color:#67e8f9;">Shelter PF &amp; Go-Bag Calculator</a>
-        </nav>
-        <noscript>
-          <p style="padding:12px;border:1px solid #f59e0b;color:#fde68a;font-size:14px;">
-            JavaScript is required to run the interactive map and live physics simulator. For real
-            emergency guidance, visit Ready.gov.
-          </p>
-        </noscript>
-      </main>
-    </div>
+    <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

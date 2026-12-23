@@ -625,6 +625,12 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
             <span>Wind Sync: {(totalBytesUsed / 1024).toFixed(1)} KB</span>
           </div>
           <div className="flex items-center justify-between text-slate-400 pt-1 border-t border-[#172030]">
+            <span>Surface (10 m)</span>
+            <span className="text-slate-200">
+              From {wind.surfaceDirDeg}° ({bearingToCompass(wind.surfaceDirDeg)}) · {wind.surfaceSpeedKmh} km/h
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-slate-400 pt-1 border-t border-[#172030]">
             <span>Offline Atlas &amp; App</span>
             <span className="text-emerald-300">{offlineCacheLabel}</span>
           </div>
@@ -634,7 +640,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
           <div className="flex items-center justify-between text-xs">
             <span className="text-slate-400 flex items-center gap-1">
               <Compass className="w-3.5 h-3.5 text-slate-500" />
-              Jet Wind From
+              Fallout Wind From
             </span>
             <span className="font-mono tabular-nums text-slate-100">
               {wind.jetDirDeg}° ({bearingToCompass(wind.jetDirDeg)}) → Plume {bearingToCompass((wind.jetDirDeg + 180) % 360)}
@@ -653,7 +659,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs">
-            <span className="text-slate-400">Upper-Level Speed (300 hPa)</span>
+            <span className="text-slate-400">Column Steering Speed</span>
             <span className="font-mono tabular-nums text-slate-100">{wind.jetSpeedKmh} km/h</span>
           </div>
           <input
@@ -674,7 +680,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
             className="w-full py-1.5 px-3 text-xs font-medium text-slate-200 bg-[#07090E] border border-[#1F2A3C] hover:border-cyan-500/50 transition-colors flex items-center justify-center gap-1.5"
           >
             <Crosshair className="w-3.5 h-3.5 text-cyan-400" />
-            Sync Real-Time Wind (~0.8 KB)
+            Sync Real-Time Wind (~1 KB)
           </button>
         )}
 
@@ -688,7 +694,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
           >
             Open-Meteo
           </a>{' '}
-          (10 m surface &amp; 300 hPa / ~9 km jet stream).
+          (10 m surface &amp; 850/500/300 hPa fallout column).
         </div>
 
         <div className="pt-2.5 border-t border-[#1F2A3C] space-y-2">
