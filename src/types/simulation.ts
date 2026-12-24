@@ -138,6 +138,57 @@ export interface StrikeNode {
   targetType: string;
   downwindBearingDeg?: number;
   windSpeedKmh?: number;
+  warheadCount?: number;
+  wave?: 1 | 2 | 3 | 4;
+  launchHr?: number;
+  detonationHr?: number;
+}
+
+export type NuclearFactionId =
+  | 'us-nato'
+  | 'russia'
+  | 'china'
+  | 'uk-france'
+  | 'india'
+  | 'pakistan'
+  | 'israel'
+  | 'dprk'
+  | 'iran-coalition';
+
+export interface GlobalExchangeArc {
+  id: string;
+  from: GeoPoint;
+  to: GeoPoint;
+  faction: NuclearFactionId;
+  wave: 1 | 2 | 3 | 4;
+  label: string;
+  deliverySystem: string;
+  warheads: number;
+  yieldKt: number;
+}
+
+export interface GlobalExchangePhase {
+  wave: 1 | 2 | 3 | 4;
+  window: string;
+  title: string;
+  summary: string;
+  warheadsCommitted: number;
+  actors: string;
+}
+
+export interface GlobalEventMeta {
+  totalWarheadsDeployed: number;
+  totalMegatons: number;
+  sootTg: number;
+  nuclearWinterFamineRisk: string;
+  participatingPowers: Array<{
+    name: string;
+    arsenalCommitted: string;
+    primaryAssets: string;
+    faction: NuclearFactionId;
+  }>;
+  phases: GlobalExchangePhase[];
+  sourcesSummary: string;
 }
 
 export interface ResponseNode {
@@ -174,6 +225,9 @@ export interface HostileAttackScenario {
   responseDescription: string;
   responseTargets: ResponseNode[];
   globalCoolingC: number;
+  isGlobalAllOut?: boolean;
+  exchangeArcs?: GlobalExchangeArc[];
+  globalEventMeta?: GlobalEventMeta;
 }
 
 export interface DecayPoint {

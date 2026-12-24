@@ -25,12 +25,15 @@ export const ImpactScaleVisualizer: React.FC<ImpactScaleVisualizerProps> = ({
     canvas.width = W * dpr;
     canvas.height = H * dpr;
 
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     let rafId = 0;
+    let lastTime = performance.now();
     let t = 0;
 
     const draw = () => {
-      t += 0.016;
+      const now = performance.now();
+      const dt = Math.min(0.05, Math.max(0.004, (now - lastTime) / 1000));
+      lastTime = now;
+      t += dt;
       ctx.save();
       ctx.scale(dpr, dpr);
 
@@ -274,7 +277,7 @@ export const ImpactScaleVisualizer: React.FC<ImpactScaleVisualizerProps> = ({
         const cx = W * 0.34;
         const topY = kmToY(cloudTopKm);
         const colH = groundY - topY;
-        const pulse = reducedMotion ? 0 : Math.sin(t * 2.2) * 2.5;
+        const pulse = Math.sin(t * 2.2) * 2.5;
 
         if (result.mode === 'nuclear') {
           // 1. Shockwave compression dome
@@ -290,7 +293,7 @@ export const ImpactScaleVisualizer: React.FC<ImpactScaleVisualizerProps> = ({
           ctx.fill();
 
           // Expanding subtle Mach wave arc
-          const waveFrac = reducedMotion ? 0.65 : (t * 0.35) % 1;
+          const waveFrac = (t * 0.35) % 1;
           ctx.beginPath();
           ctx.arc(cx, groundY, 24 + waveFrac * domeR * 1.15, Math.PI, 0);
           ctx.strokeStyle = `rgba(254, 240, 138, ${((1 - waveFrac) * 0.42).toFixed(3)})`;
@@ -502,9 +505,7 @@ export const ImpactScaleVisualizer: React.FC<ImpactScaleVisualizerProps> = ({
 
       ctx.restore();
 
-      if (!reducedMotion) {
-        rafId = window.requestAnimationFrame(draw);
-      }
+      rafId = window.requestAnimationFrame(draw);
     };
 
     draw();

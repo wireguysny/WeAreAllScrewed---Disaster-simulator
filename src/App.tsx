@@ -19,6 +19,10 @@ import {
   getHostileScenariosForCountry,
 } from './data/globalData';
 import {
+  GLOBAL_DOOMSDAY_SCENARIO,
+  GLOBAL_DOOMSDAY_SCENARIO_ID,
+} from './data/globalDoomsdayScenario';
+import {
   findNearestCity,
   findNearestOceanPoint,
   haversineKm,
@@ -205,7 +209,21 @@ export default function App() {
     point: GeoPoint;
     zoom: number;
     nonce: number;
-  } | null>(null);
+    forceProjection?: '2d' | '3d';
+    fitWorld?: boolean;
+    autoPlay?: boolean;
+  } | null>(() =>
+    initialUrl?.hostileScenarioId === GLOBAL_DOOMSDAY_SCENARIO_ID
+      ? {
+          point: { lat: 20, lon: 12 },
+          zoom: 0.9,
+          nonce: 1,
+          forceProjection: '2d',
+          fitWorld: true,
+          autoPlay: true,
+        }
+      : null
+  );
 
   // Persist user coordinates and shelter profile locally for instant offline reload
   useEffect(() => {
@@ -231,15 +249,18 @@ export default function App() {
     [nearestCity]
   );
 
-  const activeHostileScenario = useMemo(
-    () => hostileScenarios.find((s) => s.id === activeHostileScenarioId) ?? null,
-    [hostileScenarios, activeHostileScenarioId]
-  );
+  const activeHostileScenario = useMemo(() => {
+    if (activeHostileScenarioId === GLOBAL_DOOMSDAY_SCENARIO_ID) {
+      return GLOBAL_DOOMSDAY_SCENARIO;
+    }
+    return hostileScenarios.find((s) => s.id === activeHostileScenarioId) ?? null;
+  }, [hostileScenarios, activeHostileScenarioId]);
 
-  // If user switches to another country and had an active scenario, switch cleanly to that country's primary scenario
+  // If user switches to another country and had a country-specific scenario active, switch cleanly to that country's primary scenario
   useEffect(() => {
     if (
       activeHostileScenarioId &&
+      activeHostileScenarioId !== GLOBAL_DOOMSDAY_SCENARIO_ID &&
       !hostileScenarios.some((s) => s.id === activeHostileScenarioId)
     ) {
       setActiveHostileScenarioId(hostileScenarios[0]?.id ?? null);
@@ -293,8 +314,29 @@ export default function App() {
     nearestCity.lon,
   ]);
 
-  // Build spatial sample points (active strike nodes + 3x3 regional grid) for 1-request Open-Meteo batch wind field
+  // Build spatial sample points (active strike nodes + 3x3 regional grid, or 16-point planetary grid for global exchange)
   const regionalWindSamplePoints = useMemo<GeoPoint[]>(() => {
+    if (mode === 'nuclear' && activeHostileScenario?.isGlobalAllOut) {
+      return [
+        { lat: 45, lon: -100 },
+        { lat: 38, lon: -77 },
+        { lat: 51, lon: 0 },
+        { lat: 52, lon: 13 },
+        { lat: 56, lon: 38 },
+        { lat: 55, lon: 75 },
+        { lat: 52, lon: 135 },
+        { lat: 40, lon: 116 },
+        { lat: 35, lon: 139 },
+        { lat: 28, lon: 77 },
+        { lat: 33, lon: 73 },
+        { lat: 35, lon: 51 },
+        { lat: 32, lon: 35 },
+        { lat: -25, lon: 135 },
+        { lat: -23, lon: -46 },
+        { lat: 21, lon: -158 },
+      ];
+    }
+
     const pts: GeoPoint[] = [];
     if (mode === 'nuclear' && activeHostileScenario) {
       for (const t of activeHostileScenario.incomingTargets) {
@@ -462,7 +504,7 @@ export default function App() {
     (scenario: HostileAttackScenario) => {
       setMode('nuclear');
       setActiveHostileScenarioId(scenario.id);
-      // Frame the attacked country cleanly (or global view if targets span continents)
+      // Frame the attacked country cleanly and start 72-hour unfolding playback from T+0
       const avgLat =
         scenario.incomingTargets.reduce((s, t) => s + t.lat, 0) /
         Math.max(1, scenario.incomingTargets.length);
@@ -472,18 +514,53 @@ export default function App() {
       const lonSpan =
         Math.max(...scenario.incomingTargets.map((t) => t.lon)) -
         Math.min(...scenario.incomingTargets.map((t) => t.lon));
-      focusMap({ lat: avgLat, lon: avgLon }, lonSpan > 60 ? 1.5 : lonSpan > 25 ? 2.8 : 4.6);
+      setMapFocusTrigger({
+        point: { lat: avgLat, lon: avgLon },
+        zoom: lonSpan > 60 ? 1.5 : lonSpan > 25 ? 2.8 : 4.6,
+        nonce: Date.now(),
+        autoPlay: true,
+      });
     },
-    [focusMap]
+    []
   );
 
   const handleShowGlobalExchange = useCallback(() => {
+    if (activeHostileScenario?.isGlobalAllOut) {
+      setMapFocusTrigger({
+        point: { lat: 20, lon: 12 },
+        zoom: 0.9,
+        nonce: Date.now(),
+        forceProjection: '2d',
+        fitWorld: true,
+      });
+      return;
+    }
     const midLat = 36;
     const midLon = activeHostileScenario
       ? (activeHostileScenario.defenderOrigin.lon + activeHostileScenario.aggressorOrigin.lon) / 2
       : 0;
     focusMap({ lat: midLat, lon: midLon }, 1.25);
   }, [activeHostileScenario, focusMap]);
+
+  const handleActivateMotherFckerScenario = useCallback(() => {
+    setMode('nuclear');
+    if (activeSection !== 'command' && activeSection !== 'scenarios') {
+      setActiveSection('command');
+    }
+    setActiveHostileScenarioId(GLOBAL_DOOMSDAY_SCENARIO_ID);
+    setCustomGroundZero(null);
+    setCustomGroundZeroLabel(null);
+    setMapViewCenter({ lat: 20, lon: 12 });
+    setMapFocusTrigger({
+      point: { lat: 20, lon: 12 },
+      zoom: 0.9,
+      nonce: Date.now(),
+      forceProjection: '2d',
+      fitWorld: true,
+      autoPlay: true,
+    });
+    setMobileControlsOpen(false);
+  }, [activeSection]);
 
   const handleSelectCity = (city: GlobalCity) => {
     // Place user in nearby metro suburbs (~14 km out) on verified land so coastal European cities stay ashore
@@ -750,6 +827,8 @@ export default function App() {
             }
             totalBytesUsed={totalBytesUsed}
             onTestOceanImpact={handleTestOceanImpact}
+            onActivateGlobalDoomsday={handleActivateMotherFckerScenario}
+            isGlobalDoomsdayActive={activeHostileScenarioId === GLOBAL_DOOMSDAY_SCENARIO_ID}
           />
         </div>
 
@@ -765,14 +844,19 @@ export default function App() {
                 ·
               </span>
               <span className="text-slate-400">
-                {doctrine.countryName} ({doctrine.nuclearStatus})
+                {simulationResult.activeHostileScenario?.isGlobalAllOut
+                  ? 'All 9 Nuclear Powers + NATO / Regional Coalitions'
+                  : `${doctrine.countryName} (${doctrine.nuclearStatus})`}
               </span>
               <span className="text-slate-600" aria-hidden="true">
                 ·
               </span>
               <span className="font-mono tabular-nums text-cyan-300">
-                {simulationResult.strikes.length}{' '}
-                {simulationResult.strikes.length === 1 ? 'Impact Node' : 'Strike Nodes'}
+                {simulationResult.activeHostileScenario?.globalEventMeta
+                  ? `${simulationResult.strikes.length} Complexes · ${simulationResult.activeHostileScenario.globalEventMeta.totalWarheadsDeployed.toLocaleString()} Warheads`
+                  : `${simulationResult.strikes.length} ${
+                      simulationResult.strikes.length === 1 ? 'Impact Node' : 'Strike Nodes'
+                    }`}
               </span>
             </div>
 
@@ -887,6 +971,8 @@ export default function App() {
               onActivateHostileScenario={handleActivateHostileScenario}
               onClearHostileScenario={() => setActiveHostileScenarioId(null)}
               onShowGlobalExchange={handleShowGlobalExchange}
+              onActivateGlobalDoomsday={handleActivateMotherFckerScenario}
+              isGlobalDoomsdayActive={activeHostileScenarioId === GLOBAL_DOOMSDAY_SCENARIO_ID}
               shelterType={shelterType}
               onShelterTypeChange={setShelterType}
             />
@@ -905,6 +991,16 @@ export default function App() {
         <div className="max-w-[1720px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-1 text-center sm:text-left">
             <span className="font-semibold text-slate-200">We Are All Screwed</span>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <span>
+              Created by <span className="text-slate-200 font-medium">Brian McLoughlin</span> at{' '}
+              <a
+                href="mailto:Brian@BrianMcloughlin.me"
+                className="text-cyan-300 hover:text-cyan-200 underline underline-offset-2 transition-colors"
+              >
+                Brian@BrianMcloughlin.me
+              </a>
+            </span>
             <span className="text-slate-600" aria-hidden="true">·</span>
             <span>Educational catastrophe &amp; preparedness simulator running 100% in your browser.</span>
             <span className="text-slate-600" aria-hidden="true">·</span>

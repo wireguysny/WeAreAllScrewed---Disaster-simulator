@@ -25,7 +25,13 @@ import {
   Satellite,
   Target,
 } from 'lucide-react';
-import { GeoPoint, RegionalWindNode, SimulationResult, WindVector } from '../types/simulation';
+import {
+  GeoPoint,
+  NuclearFactionId,
+  RegionalWindNode,
+  SimulationResult,
+  WindVector,
+} from '../types/simulation';
 import { GLOBAL_CITIES, SUPERVOLCANO_SITES } from '../data/globalData';
 import {
   bearingToCompass,
@@ -34,6 +40,18 @@ import {
   haversineKm,
 } from '../engine/physics';
 import { sampleWindFieldAtPoint } from '../services/windService';
+
+const FACTION_ARC_COLORS: Record<NuclearFactionId, { base: string; head: string }> = {
+  'us-nato': { base: 'rgba(34, 211, 238, 0.52)', head: '#A5F3FC' },
+  'uk-france': { base: 'rgba(96, 165, 250, 0.56)', head: '#BFDBFE' },
+  russia: { base: 'rgba(239, 68, 68, 0.56)', head: '#FCA5A5' },
+  china: { base: 'rgba(245, 158, 11, 0.56)', head: '#FDE68A' },
+  dprk: { base: 'rgba(249, 115, 22, 0.62)', head: '#FED7AA' },
+  india: { base: 'rgba(167, 139, 250, 0.62)', head: '#DDD6FE' },
+  pakistan: { base: 'rgba(244, 63, 94, 0.62)', head: '#FECDD3' },
+  israel: { base: 'rgba(250, 204, 21, 0.64)', head: '#FEF08A' },
+  'iran-coalition': { base: 'rgba(52, 211, 153, 0.58)', head: '#A7F3D0' },
+};
 
 interface TacticalMapProps {
   result: SimulationResult;
@@ -46,7 +64,14 @@ interface TacticalMapProps {
   onSetUserPoint: (pt: GeoPoint) => void;
   onSetCustomGroundZero: (pt: GeoPoint) => void;
   onMapPanRegion?: (center: GeoPoint) => void;
-  mapFocusTrigger: { point: GeoPoint; zoom: number; nonce: number } | null;
+  mapFocusTrigger: {
+    point: GeoPoint;
+    zoom: number;
+    nonce: number;
+    forceProjection?: '2d' | '3d';
+    fitWorld?: boolean;
+    autoPlay?: boolean;
+  } | null;
 }
 
 type MapClickMode = 'pan' | 'set-user' | 'set-target';
@@ -147,13 +172,20 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
   const [showWind, setShowWind] = useState(true);
   const [showEvac, setShowEvac] = useState(true);
   const [showTrajectories, setShowTrajectories] = useState(true);
+  const [animateMotion, setAnimateMotion] = useState(true);
   const [showLayerMenu, setShowLayerMenu] = useState(false);
 
-  // Live Impact Playback State
+  // 72-Hour Continuous Timeline Playback State
+  const MAX_TIMELINE_HOURS = 72;
   const [isPlaying, setIsPlaying] = useState(false);
-  const [playbackPhase, setPlaybackPhase] = useState<'idle' | 'shockwave' | 'plume'>('idle');
-  const shockProgressRef = useRef<number>(0);
-  const [shockSecondsReadout, setShockSecondsReadout] = useState<number>(0);
+  const [playbackSpeed, setPlaybackSpeed] = useState<1 | 2 | 4>(1);
+  const simTimeRef = useRef<number>(Math.min(MAX_TIMELINE_HOURS, Math.max(0, elapsedHours)));
+  const [simTimeDisplay, setSimTimeDisplay] = useState<number>(
+    Math.min(MAX_TIMELINE_HOURS, Math.max(0, elapsedHours))
+  );
+  const lastReportedHourRef = useRef<number>(Math.max(1, Math.round(elapsedHours)));
+  const lastAutoPlayNonceRef = useRef<number>(0);
+  const [scrubNonce, setScrubNonce] = useState<number>(0);
 
   const [hoverProbe, setHoverProbe] = useState<{
     lat: number;
@@ -179,13 +211,40 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     return { land, borders, graticule };
   }, []);
 
-  // Respond to external focus requests
+  // Respond to external focus requests (including full-world 2D reset & scenario auto-play)
   useEffect(() => {
     if (mapFocusTrigger) {
-      setCenter(mapFocusTrigger.point);
-      setZoom(mapFocusTrigger.zoom);
+      if (mapFocusTrigger.forceProjection) {
+        setProjectionMode(mapFocusTrigger.forceProjection);
+      }
+      if (mapFocusTrigger.fitWorld) {
+        setBaseStyle('vector');
+        setCenter({ lat: 20, lon: 12 });
+        const baseScale = Math.max(60, Math.min(size.width, size.height) * 0.28);
+        const worldScale = Math.min(
+          (size.width / (2 * Math.PI)) * 0.96,
+          (size.height / Math.PI) * 0.86
+        );
+        const fitZoom = Math.max(0.55, Math.min(1.6, worldScale / baseScale));
+        setZoom(fitZoom);
+      } else {
+        setCenter(mapFocusTrigger.point);
+        setZoom(mapFocusTrigger.zoom);
+      }
+
+      if (
+        mapFocusTrigger.autoPlay &&
+        mapFocusTrigger.nonce !== lastAutoPlayNonceRef.current
+      ) {
+        lastAutoPlayNonceRef.current = mapFocusTrigger.nonce;
+        simTimeRef.current = 0;
+        setSimTimeDisplay(0);
+        lastReportedHourRef.current = 1;
+        onElapsedHoursChange?.(1);
+        setIsPlaying(true);
+      }
     }
-  }, [mapFocusTrigger]);
+  }, [mapFocusTrigger, size.width, size.height, onElapsedHoursChange]);
 
   // Debounce viewport region changes so panning to another continent refreshes the live regional wind field
   useEffect(() => {
@@ -411,13 +470,15 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     bctx.restore();
   }, [size, projection, projectionMode, activeBaseStyle, worldGeo]);
 
-  // Precompute plume growth progress
-  const plumeProgress = useMemo(() => {
-    if (result.plumeContours.length === 0) return 0;
-    const maxLen = result.plumeContours[result.plumeContours.length - 1].lengthKm;
-    const travelKm = Math.max(15, elapsedHours * Math.max(18, wind.jetSpeedKmh));
-    return Math.min(1, Math.max(0.18, travelKm / Math.max(25, maxLen)));
-  }, [result.plumeContours, elapsedHours, wind.jetSpeedKmh]);
+  // Sync external elapsedHours updates when not actively playing
+  useEffect(() => {
+    if (!isPlaying && Math.abs(elapsedHours - lastReportedHourRef.current) >= 1) {
+      const clamped = Math.min(MAX_TIMELINE_HOURS, Math.max(0, elapsedHours));
+      simTimeRef.current = clamped;
+      setSimTimeDisplay(clamped);
+      lastReportedHourRef.current = Math.max(1, Math.round(clamped));
+    }
+  }, [elapsedHours, isPlaying]);
 
   // Wind particles & plume embers
   const particlesRef = useRef<WindParticle[]>([]);
@@ -450,41 +511,51 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     }
   }, [size.width, size.height]);
 
-  // Live animated playback timer
+  // 72-Hour Continuous Two-Stage Unfolding Playback Clock
+  // Stage 1 (0–2.2h): slow dramatic cadence so missile arcs, sequential waves, flashes & blast rings unfold legibly
+  // Stage 2 (2.2–72h): smooth accelerated drift so 72 hours of fallout landing & 7-10 radiation decay play out visibly
   useEffect(() => {
     if (!isPlaying) return;
     let frameId = 0;
     let lastTime = performance.now();
-    let hourAccumulator = elapsedHours;
+    let lastUiSync = lastTime;
+    const isMultiWave = result.strikes.length > 1 || Boolean(result.activeHostileScenario);
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, (now - lastTime) / 1000);
       lastTime = now;
 
-      if (playbackPhase === 'shockwave') {
-        shockProgressRef.current += dt * 0.27;
-        const outerKm = Math.max(
-          5,
-          result.blastZones[result.blastZones.length - 1]?.radiusKm ?? 15
-        );
-        const totalShockSec = Math.round((outerKm * 1000) / 343);
-        setShockSecondsReadout(Math.round(Math.min(1, shockProgressRef.current) * totalShockSec));
+      const cur = simTimeRef.current;
+      let rateHrPerSec: number;
+      if (isMultiWave) {
+        if (cur < 0.5) rateHrPerSec = 0.11;
+        else if (cur < 2.2) rateHrPerSec = 0.26;
+        else if (cur < 12) rateHrPerSec = 1.9;
+        else rateHrPerSec = 4.6;
+      } else {
+        if (cur < 0.25) rateHrPerSec = 0.065;
+        else if (cur < 2.0) rateHrPerSec = 0.55;
+        else if (cur < 12) rateHrPerSec = 2.2;
+        else rateHrPerSec = 5.0;
+      }
 
-        if (shockProgressRef.current >= 1) {
-          shockProgressRef.current = 1;
-          setPlaybackPhase('plume');
-          hourAccumulator = 1;
-          onElapsedHoursChange?.(1);
+      const next = Math.min(MAX_TIMELINE_HOURS, cur + dt * rateHrPerSec * playbackSpeed);
+      simTimeRef.current = next;
+
+      // Throttle React HUD state updates to ~12 Hz while canvas renders smoothly at 60 fps
+      if (now - lastUiSync >= 80 || next >= MAX_TIMELINE_HOURS) {
+        lastUiSync = now;
+        setSimTimeDisplay(next);
+        const reportedHr = Math.max(1, Math.round(next));
+        if (reportedHr !== lastReportedHourRef.current) {
+          lastReportedHourRef.current = reportedHr;
+          onElapsedHoursChange?.(reportedHr);
         }
-      } else if (playbackPhase === 'plume') {
-        hourAccumulator += dt * 18;
-        if (hourAccumulator >= 168) {
-          onElapsedHoursChange?.(168);
-          setIsPlaying(false);
-          setPlaybackPhase('idle');
-          return;
-        }
-        onElapsedHoursChange?.(Math.max(1, Math.round(hourAccumulator)));
+      }
+
+      if (next >= MAX_TIMELINE_HOURS) {
+        setIsPlaying(false);
+        return;
       }
 
       frameId = window.requestAnimationFrame(tick);
@@ -492,27 +563,98 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
 
     frameId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(frameId);
-  }, [isPlaying, playbackPhase, result.blastZones, onElapsedHoursChange]);
+  }, [isPlaying, playbackSpeed, result.strikes.length, result.activeHostileScenario, onElapsedHoursChange]);
 
   const handleTogglePlay = () => {
     if (isPlaying) {
       setIsPlaying(false);
     } else {
-      shockProgressRef.current = 0;
-      setShockSecondsReadout(0);
-      setPlaybackPhase('shockwave');
-      onElapsedHoursChange?.(1);
+      if (simTimeRef.current >= MAX_TIMELINE_HOURS - 0.1 || simTimeRef.current === 6) {
+        simTimeRef.current = 0;
+        setSimTimeDisplay(0);
+        lastReportedHourRef.current = 1;
+        onElapsedHoursChange?.(1);
+      }
       setIsPlaying(true);
     }
   };
 
   const handleResetPlayback = () => {
     setIsPlaying(false);
-    setPlaybackPhase('idle');
-    shockProgressRef.current = 0;
-    setShockSecondsReadout(0);
-    onElapsedHoursChange?.(6);
+    simTimeRef.current = 0;
+    setSimTimeDisplay(0);
+    setScrubNonce((n) => n + 1);
+    lastReportedHourRef.current = 1;
+    onElapsedHoursChange?.(1);
   };
+
+  const handleScrubTime = (nextHours: number) => {
+    const clamped = Math.max(0, Math.min(MAX_TIMELINE_HOURS, nextHours));
+    simTimeRef.current = clamped;
+    setSimTimeDisplay(clamped);
+    setScrubNonce((n) => n + 1);
+    const reportedHr = Math.max(1, Math.round(clamped));
+    if (reportedHr !== lastReportedHourRef.current) {
+      lastReportedHourRef.current = reportedHr;
+      onElapsedHoursChange?.(reportedHr);
+    }
+  };
+
+  const formatSimClock = (hrs: number): string => {
+    if (hrs < 1) {
+      return `T+${Math.round(hrs * 60)}m`;
+    }
+    if (hrs < 24) {
+      const h = Math.floor(hrs);
+      const m = Math.floor((hrs - h) * 60);
+      return `T+${h}h ${String(m).padStart(2, '0')}m`;
+    }
+    return `T+${Math.floor(hrs)}h (${(hrs / 24).toFixed(1)}d)`;
+  };
+
+  const timelinePhaseInfo = useMemo(() => {
+    const t = simTimeDisplay;
+    const isGlobal = Boolean(result.activeHostileScenario?.isGlobalAllOut);
+    const isHostile = Boolean(result.activeHostileScenario);
+    const detonatedCount = result.strikes.filter((s) => t >= (s.detonationHr ?? 0.02)).length;
+    const decayPct =
+      t < 1
+        ? 100
+        : Math.max(0.4, Math.min(100, Math.pow(Math.max(1, t), -1.2) * 100));
+    const maxWind = Math.max(24, wind.jetSpeedKmh);
+    const estReachKm =
+      detonatedCount === 0
+        ? 0
+        : Math.round(Math.min(3400, Math.max(0, t - 0.1) * maxWind * 0.62));
+
+    let phaseLabel = '72H FALLOUT FOOTPRINT COMPLETE';
+    if (isGlobal) {
+      if (t < 0.02) phaseLabel = 'DEFCON 1 · GLOBAL LAUNCH WARNING';
+      else if (t < 0.26) phaseLabel = 'WAVE 1 · NATO–RUSSIA OPENING SALVO';
+      else if (t < 0.72) phaseLabel = 'WAVE 2 · FULL STRATEGIC TRIAD EXCHANGE';
+      else if (t < 1.32) phaseLabel = 'WAVE 3 · INDO-PACIFIC, CHINA & DPRK';
+      else if (t < 2.05) phaseLabel = 'WAVE 4 · SOUTH ASIA & MIDDLE EAST CASCADE';
+      else if (t < 24) phaseLabel = 'DAY 1 · CONTINENTAL FALLOUT PLUMES DRIFTING';
+      else if (t < 48) phaseLabel = 'DAY 2 · HEMISPHERIC FALLOUT LANDING';
+      else phaseLabel = 'DAY 3 (72H) · FALLOUT FOOTPRINT & NUCLEAR WINTER';
+    } else if (isHostile) {
+      if (t < 0.02) phaseLabel = 'EARLY WARNING · INCOMING SALVO';
+      else if (t < 0.45) phaseLabel = 'INCOMING IMPACTS & BLAST EXPANSION';
+      else if (t < 1.1) phaseLabel = 'RETALIATORY LAUNCH & INITIAL FALLOUT';
+      else if (t < 24) phaseLabel = 'DAY 1 · HEAVY FALLOUT LANDING DOWNWIND';
+      else if (t < 48) phaseLabel = 'DAY 2 · REGIONAL FALLOUT DEPOSITION';
+      else phaseLabel = 'DAY 3 (72H) · EXTENDED FALLOUT FOOTPRINT';
+    } else {
+      if (t < 0.02) phaseLabel = 'PRE-IMPACT · COUNTDOWN';
+      else if (t < 0.2) phaseLabel = 'DETONATION FLASH & BLAST RINGS EXPANDING';
+      else if (t < 6) phaseLabel = 'MUSHROOM CLOUD & LETHAL CORE FALLOUT';
+      else if (t < 24) phaseLabel = 'DAY 1 · DOWNWIND FALLOUT / ASH LANDING';
+      else if (t < 48) phaseLabel = 'DAY 2 · LONG-RANGE FALLOUT DEPOSITION';
+      else phaseLabel = 'DAY 3 (72H) · 72-HOUR FALLOUT FOOTPRINT';
+    }
+
+    return { detonatedCount, totalStrikes: result.strikes.length, decayPct, estReachKm, phaseLabel };
+  }, [simTimeDisplay, result.activeHostileScenario, result.strikes, wind.jetSpeedKmh]);
 
   // Dynamic Scale Bar Calculation (2D Mode)
   const scaleBar = useMemo(() => {
@@ -542,11 +684,15 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     canvas.width = Math.max(1, size.width * dpr);
     canvas.height = Math.max(1, size.height * dpr);
 
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const shouldAnimate = animateMotion || isPlaying;
     let rafId = 0;
+    let lastFrameMs = performance.now();
 
     const drawFrame = () => {
-      const animClock = performance.now() / 1000;
+      const nowMs = performance.now();
+      const dtScale = Math.min(2.5, Math.max(0.2, (nowMs - lastFrameMs) / 16.667));
+      lastFrameMs = nowMs;
+      const animClock = nowMs / 1000;
       ctx.save();
       ctx.scale(dpr, dpr);
 
@@ -705,10 +851,10 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             ctx.stroke();
           }
 
-          if (!reducedMotion) {
-            p.x += vx * p.speedMul;
-            p.y += vy * p.speedMul;
-            p.age += 1;
+          if (shouldAnimate) {
+            p.x += vx * p.speedMul * dtScale;
+            p.y += vy * p.speedMul * dtScale;
+            p.age += dtScale;
             if (
               p.age >= p.maxAge ||
               p.x < -20 ||
@@ -724,25 +870,149 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         }
       }
 
-      // 3. Volumetric Fallout / Ash Plume + Drifting Radioactive Embers (Per-Strike Real Local Wind)
+      const isGlobalAllOut = Boolean(result.activeHostileScenario?.isGlobalAllOut);
+      const simTime = simTimeRef.current;
+
+      // 2.5 Stratospheric Soot / Nuclear Winter Belt Veil in Global All-Out Event (builds T+2h → T+72h)
+      if (isGlobalAllOut && projectionMode === '2d' && simTime > 1.5) {
+        const sootFactor = Math.min(1, Math.max(0.08, (simTime - 1.5) / 48));
+        const northTop = projection([center.lon, 68]);
+        const northBot = projection([center.lon, 18]);
+        if (isFinitePoint(northTop) && isFinitePoint(northBot)) {
+          const y1 = Math.min(northTop[1], northBot[1]);
+          const y2 = Math.max(northTop[1], northBot[1]);
+          const sootGrad = ctx.createLinearGradient(0, y1, 0, y2);
+          sootGrad.addColorStop(0, 'rgba(180, 83, 9, 0)');
+          sootGrad.addColorStop(0.28, `rgba(220, 38, 38, ${(0.11 * sootFactor).toFixed(3)})`);
+          sootGrad.addColorStop(0.65, `rgba(245, 158, 11, ${(0.13 * sootFactor).toFixed(3)})`);
+          sootGrad.addColorStop(1, 'rgba(180, 83, 9, 0)');
+          ctx.fillStyle = sootGrad;
+          ctx.fillRect(0, y1, size.width, Math.max(10, y2 - y1));
+        }
+      }
+
+      // 3. Progressive 72-Hour Fallout Deposition Landing Zones & Dose Contours (Per-Strike Real Local Wind)
       if (showPlume && result.plumeContours.length > 0) {
-        const reversedPlumes = [...result.plumeContours].reverse();
+        const reversedPlumes = isGlobalAllOut
+          ? [result.plumeContours[result.plumeContours.length - 1], result.plumeContours[1] ?? result.plumeContours[0]].filter(Boolean)
+          : [...result.plumeContours].reverse();
+        const polySteps = isGlobalAllOut ? 16 : 36;
+
         for (const strike of result.strikes) {
+          const detHr = strike.detonationHr ?? 0.02;
+          const hoursSinceDet = simTime - detHr;
+          // Plume only begins drifting downwind once detonation has occurred
+          if (hoursSinceDet <= 0.03) continue;
+
+          const sCheck = projection([strike.lon, strike.lat]);
+          if (
+            isGlobalAllOut &&
+            (!isFinitePoint(sCheck) ||
+              sCheck[0] < -260 ||
+              sCheck[0] > size.width + 260 ||
+              sCheck[1] < -260 ||
+              sCheck[1] > size.height + 260)
+          ) {
+            continue;
+          }
+
           const strikeDownwind = strike.downwindBearingDeg ?? result.downwindBearingDeg;
-          const strikeSpeedRatio = strike.isPrimary
-            ? 1
-            : Math.pow(Math.max(12, strike.windSpeedKmh ?? wind.jetSpeedKmh) / Math.max(12, wind.jetSpeedKmh), 0.5);
+          const strikeWindKmh = Math.max(18, strike.windSpeedKmh ?? wind.jetSpeedKmh);
+          const burstFalloutMul =
+            result.mode === 'nuclear'
+              ? strike.burstType === 'surface'
+                ? 1.0
+                : 0.24
+              : 1.0;
+          const strikeSpeedRatio = Math.pow(strikeWindKmh / Math.max(18, wind.jetSpeedKmh), 0.5);
+          const mirvPlumeMul =
+            isGlobalAllOut && (strike.warheadCount ?? 1) >= 80
+              ? 1.45
+              : isGlobalAllOut && (strike.warheadCount ?? 1) >= 20
+              ? 1.15
+              : 1.0;
           const strikeScale = strike.isPrimary
-            ? 1
+            ? burstFalloutMul * mirvPlumeMul
             : Math.min(
-                1,
-                Math.pow(strike.yieldKt / Math.max(100, result.strikes[0]?.yieldKt || 300), 0.45)
+                1.5,
+                Math.pow(strike.yieldKt / Math.max(100, result.strikes[0]?.yieldKt || 300), 0.42) *
+                  burstFalloutMul *
+                  mirvPlumeMul
               );
 
+          // Real-time physical downwind transport distance (km) over the 72-hour window
+          const windAdvectKm = hoursSinceDet * strikeWindKmh * 0.68;
+
+          // Layer 3A: 72-Hour Extended Fallout Landing / Deposition Cloud (grows continuously 1h → 72h)
+          if (hoursSinceDet > 0.12) {
+            const max72hCapKm =
+              result.mode === 'supervolcano'
+                ? 4200
+                : isGlobalAllOut
+                ? Math.min(2700, 1250 * strikeScale + 650)
+                : Math.min(3100, 1850 * Math.max(0.45, strikeScale) + 600);
+            const landingLenKm = Math.min(max72hCapKm, windAdvectKm * Math.max(0.55, strikeScale));
+            const landingWidKm = Math.min(
+              landingLenKm * 0.34,
+              Math.max(14, (result.plumeContours[result.plumeContours.length - 1]?.maxWidthKm ?? 60) * strikeScale * (0.45 + Math.min(1.65, Math.sqrt(hoursSinceDet / 6))))
+            );
+
+            if (landingLenKm > 4) {
+              const landPts = buildPlumePolygon(
+                { lat: strike.lat, lon: strike.lon },
+                strikeDownwind,
+                landingLenKm,
+                landingWidKm,
+                polySteps
+              );
+              ctx.beginPath();
+              let lStarted = false;
+              for (const gp of landPts) {
+                const xy = projection([gp.lon, gp.lat]);
+                if (!isFinitePoint(xy)) continue;
+                if (!lStarted) {
+                  ctx.moveTo(xy[0], xy[1]);
+                  lStarted = true;
+                } else {
+                  ctx.lineTo(xy[0], xy[1]);
+                }
+              }
+              if (lStarted) {
+                ctx.closePath();
+                ctx.fillStyle =
+                  result.mode === 'supervolcano'
+                    ? 'rgba(148, 163, 184, 0.14)'
+                    : isGlobalAllOut
+                    ? 'rgba(234, 179, 8, 0.085)'
+                    : 'rgba(163, 230, 53, 0.095)';
+                ctx.fill();
+                ctx.save();
+                ctx.setLineDash([4, 4]);
+                ctx.strokeStyle =
+                  result.mode === 'supervolcano'
+                    ? 'rgba(203, 213, 225, 0.38)'
+                    : isGlobalAllOut
+                    ? 'rgba(250, 204, 21, 0.24)'
+                    : 'rgba(163, 230, 53, 0.45)';
+                ctx.lineWidth = strike.isPrimary ? 1.15 : 0.65;
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+          }
+
+          // 7-10 Radiation Decay Visual Modulation (inner hot radiation fades subtly over 72h while deposition stays mapped)
+          const decayAlpha =
+            result.mode === 'nuclear'
+              ? Math.max(0.36, Math.min(1.0, Math.pow(Math.max(1, hoursSinceDet), -0.26)))
+              : 1.0;
+
+          // Layer 3B: Glasstone-Dolan Dose-Rate Contours expanding cleanly at real wind speed
           for (const contour of reversedPlumes) {
-            const activeLen = contour.lengthKm * plumeProgress * strikeScale * strikeSpeedRatio;
-            const activeWid =
-              contour.maxWidthKm * Math.min(1, plumeProgress * 1.15) * strikeScale;
+            const fullLen = contour.lengthKm * strikeScale * strikeSpeedRatio;
+            const activeLen = Math.min(fullLen, windAdvectKm * 1.12);
+            const growFrac = Math.min(1, activeLen / Math.max(1, fullLen));
+            const activeWid = contour.maxWidthKm * strikeScale * Math.min(1, Math.pow(growFrac, 0.72));
             if (activeLen < 1.5) continue;
 
             const polyPts = buildPlumePolygon(
@@ -750,7 +1020,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
               strikeDownwind,
               activeLen,
               activeWid,
-              36
+              polySteps
             );
 
             ctx.beginPath();
@@ -768,44 +1038,58 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             if (!started) continue;
             ctx.closePath();
 
-            const pOrigin = projection([strike.lon, strike.lat]);
-            const pTipGeo = destinationPoint(
-              { lat: strike.lat, lon: strike.lon },
-              strikeDownwind,
-              activeLen
-            );
-            const pTip = projection([pTipGeo.lon, pTipGeo.lat]);
-
-            if (
-              isFinitePoint(pOrigin) &&
-              isFinitePoint(pTip) &&
-              Math.hypot(pTip[0] - pOrigin[0], pTip[1] - pOrigin[1]) > 8
-            ) {
-              const pg = ctx.createLinearGradient(pOrigin[0], pOrigin[1], pTip[0], pTip[1]);
-              pg.addColorStop(0, contour.color);
-              pg.addColorStop(0.72, contour.color);
-              pg.addColorStop(1, 'rgba(245, 158, 11, 0.04)');
-              ctx.fillStyle = pg;
-            } else {
+            ctx.save();
+            ctx.globalAlpha = decayAlpha;
+            if (isGlobalAllOut) {
               ctx.fillStyle = contour.color;
+              ctx.fill();
+              ctx.strokeStyle = contour.strokeColor;
+              ctx.lineWidth = 0.6;
+              ctx.stroke();
+            } else {
+              const pOrigin = projection([strike.lon, strike.lat]);
+              const pTipGeo = destinationPoint(
+                { lat: strike.lat, lon: strike.lon },
+                strikeDownwind,
+                activeLen
+              );
+              const pTip = projection([pTipGeo.lon, pTipGeo.lat]);
+
+              if (
+                isFinitePoint(pOrigin) &&
+                isFinitePoint(pTip) &&
+                Math.hypot(pTip[0] - pOrigin[0], pTip[1] - pOrigin[1]) > 8
+              ) {
+                const pg = ctx.createLinearGradient(pOrigin[0], pOrigin[1], pTip[0], pTip[1]);
+                pg.addColorStop(0, contour.color);
+                pg.addColorStop(0.72, contour.color);
+                pg.addColorStop(1, 'rgba(245, 158, 11, 0.04)');
+                ctx.fillStyle = pg;
+              } else {
+                ctx.fillStyle = contour.color;
+              }
+              ctx.fill();
+              ctx.strokeStyle = contour.strokeColor;
+              ctx.lineWidth = strike.isPrimary ? 1.2 : 0.75;
+              ctx.stroke();
             }
-            ctx.fill();
-            ctx.strokeStyle = contour.strokeColor;
-            ctx.lineWidth = strike.isPrimary ? 1.2 : 0.7;
-            ctx.stroke();
+            ctx.restore();
           }
         }
 
-        // Animated downwind glowing embers inside primary plume
+        // Animated downwind glowing fallout embers inside primary plume (once primary detonates)
+        const primaryStrike = result.strikes[0];
+        const primaryHours = simTime - (primaryStrike?.detonationHr ?? 0.02);
         const outerContour = result.plumeContours[result.plumeContours.length - 1];
-        if (outerContour) {
-          const maxLen = outerContour.lengthKm * plumeProgress;
-          const maxWid = outerContour.maxWidthKm * Math.min(1, plumeProgress * 1.15);
+        if (outerContour && primaryHours > 0.08) {
+          const primaryWindKmh = Math.max(18, primaryStrike?.windSpeedKmh ?? wind.jetSpeedKmh);
+          const maxLen = Math.min(2600, Math.max(outerContour.lengthKm * 0.2, primaryHours * primaryWindKmh * 0.68));
+          const maxWid = Math.min(maxLen * 0.34, outerContour.maxWidthKm * (0.5 + Math.min(1.5, Math.sqrt(primaryHours / 6))));
           if (maxLen > 4) {
             const perpBearing = (result.downwindBearingDeg + 90) % 360;
             for (const ember of embersRef.current) {
-              if (!reducedMotion) {
-                ember.u += ember.speed;
+              if (shouldAnimate) {
+                ember.u += ember.speed * dtScale;
                 if (ember.u > 1) {
                   ember.u = 0.02;
                   ember.v = (Math.random() * 2 - 1) * 0.78;
@@ -838,80 +1122,157 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         }
       }
 
-      // 4. Volumetric Blast Zones & Incandescent Ground Zero Thermal Bloom
+      // 4. Chronological Expanding Blast Zones, Detonation Flashes & Thermal Blooms
       if (showBlast && result.blastZones.length > 0) {
         const reversedZones = [...result.blastZones].reverse();
-        for (const strike of result.strikes) {
-          const strikeRadiusFactor = strike.isPrimary
-            ? 1
-            : Math.cbrt(strike.yieldKt / Math.max(15, result.strikes[0]?.yieldKt || 300));
+        const useTacticalWorldRings = isGlobalAllOut && zoom < 2.2;
 
-          for (const zone of reversedZones) {
-            const radiusDeg = zone.radiusKm * strikeRadiusFactor * EARTH_DEG_PER_KM;
-            if (!Number.isFinite(radiusDeg) || radiusDeg <= 0.001) continue;
-            const circle = geoCircle()
-              .center([strike.lon, strike.lat])
-              .radius(Math.min(45, radiusDeg))();
-
-            ctx.beginPath();
-            path(circle);
-            ctx.fillStyle = zone.color;
-            ctx.fill();
-            ctx.strokeStyle = zone.strokeColor;
-            ctx.lineWidth = strike.isPrimary ? 1.45 : 0.8;
-            ctx.stroke();
-
-            if (strike.isPrimary && projectionMode === '2d') {
-              const edgePt = destinationPoint(
-                { lat: strike.lat, lon: strike.lon },
-                45,
-                zone.radiusKm
-              );
-              const centerXY = projection([strike.lon, strike.lat]);
-              const edgeXY = projection([edgePt.lon, edgePt.lat]);
-              if (
-                isFinitePoint(centerXY) &&
-                isFinitePoint(edgeXY) &&
-                Math.hypot(edgeXY[0] - centerXY[0], edgeXY[1] - centerXY[1]) > 38
-              ) {
-                ctx.font = '600 9px "IBM Plex Mono", monospace';
-                const tag = `${zone.label.split(' ')[0]} · ${zone.radiusKm}km`;
-                ctx.fillStyle = 'rgba(6, 9, 17, 0.8)';
-                const tw = ctx.measureText(tag).width;
-                ctx.fillRect(edgeXY[0] - 3, edgeXY[1] - 9, tw + 6, 12);
-                ctx.fillStyle = zone.strokeColor;
-                ctx.fillText(tag, edgeXY[0], edgeXY[1]);
-              }
-            }
-          }
+        for (let sIdx = 0; sIdx < result.strikes.length; sIdx++) {
+          const strike = result.strikes[sIdx];
+          const detHr = strike.detonationHr ?? 0.02;
+          const hoursSinceDet = simTime - detHr;
+          if (hoursSinceDet < 0) continue;
 
           const sXY = projection([strike.lon, strike.lat]);
-          if (isFinitePoint(sXY)) {
-            const pulse = reducedMotion ? 0 : Math.sin(animClock * 3.4) * 2.5;
-            const bloomR = Math.max(6, (strike.isPrimary ? 26 : 13) + pulse);
-            const core = ctx.createRadialGradient(sXY[0], sXY[1], 1, sXY[0], sXY[1], bloomR);
-            core.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
-            core.addColorStop(0.28, 'rgba(254, 240, 138, 0.72)');
-            core.addColorStop(0.62, 'rgba(249, 115, 22, 0.28)');
-            core.addColorStop(1, 'rgba(239, 68, 68, 0)');
-            ctx.fillStyle = core;
+          if (
+            !isFinitePoint(sXY) ||
+            (isGlobalAllOut &&
+              (sXY[0] < -60 || sXY[0] > size.width + 60 || sXY[1] < -60 || sXY[1] > size.height + 60))
+          ) {
+            continue;
+          }
+
+          // Blast rings rapidly expand from 0 → 100% over first ~3.5 min after detonation
+          const ringGrow = Math.min(1, Math.max(0.08, hoursSinceDet / 0.06));
+          const mirvBoost = isGlobalAllOut
+            ? Math.min(16, 4 + Math.log10(Math.max(1, strike.warheadCount ?? 1)) * 5.6)
+            : 0;
+
+          if (!useTacticalWorldRings) {
+            const strikeRadiusFactor = strike.isPrimary
+              ? 1
+              : Math.cbrt(strike.yieldKt / Math.max(15, result.strikes[0]?.yieldKt || 300));
+
+            for (const zone of reversedZones) {
+              const radiusDeg = zone.radiusKm * strikeRadiusFactor * ringGrow * EARTH_DEG_PER_KM;
+              if (!Number.isFinite(radiusDeg) || radiusDeg <= 0.001) continue;
+              const circle = geoCircle()
+                .center([strike.lon, strike.lat])
+                .radius(Math.min(45, radiusDeg))();
+
+              ctx.beginPath();
+              path(circle);
+              ctx.fillStyle = zone.color;
+              ctx.fill();
+              ctx.strokeStyle = zone.strokeColor;
+              ctx.lineWidth = strike.isPrimary ? 1.5 : 0.9;
+              ctx.stroke();
+
+              if (strike.isPrimary && projectionMode === '2d' && ringGrow >= 0.9) {
+                const edgePt = destinationPoint(
+                  { lat: strike.lat, lon: strike.lon },
+                  45,
+                  zone.radiusKm
+                );
+                const centerXY = projection([strike.lon, strike.lat]);
+                const edgeXY = projection([edgePt.lon, edgePt.lat]);
+                if (
+                  isFinitePoint(centerXY) &&
+                  isFinitePoint(edgeXY) &&
+                  Math.hypot(edgeXY[0] - centerXY[0], edgeXY[1] - centerXY[1]) > 38
+                ) {
+                  ctx.font = '600 9px "IBM Plex Mono", monospace';
+                  const tag = `${zone.label.split(' ')[0]} · ${zone.radiusKm}km`;
+                  ctx.fillStyle = 'rgba(6, 9, 17, 0.8)';
+                  const tw = ctx.measureText(tag).width;
+                  ctx.fillRect(edgeXY[0] - 3, edgeXY[1] - 9, tw + 6, 12);
+                  ctx.fillStyle = zone.strokeColor;
+                  ctx.fillText(tag, edgeXY[0], edgeXY[1]);
+                }
+              }
+            }
+          } else {
+            // World-scale 3-tier concentric blast rings so blast envelopes stay unmistakable even zoomed out to full 2D planet
+            const outerR = (10 + mirvBoost * 1.15) * ringGrow;
+            const midR = outerR * 0.62;
+            const innerR = outerR * 0.32;
+
             ctx.beginPath();
-            ctx.arc(sXY[0], sXY[1], bloomR, 0, Math.PI * 2);
+            ctx.arc(sXY[0], sXY[1], outerR, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.12)';
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.58)';
+            ctx.lineWidth = 0.85;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(sXY[0], sXY[1], midR, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(239, 68, 68, 0.78)';
+            ctx.lineWidth = 0.9;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(sXY[0], sXY[1], innerR, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(254, 240, 138, 0.68)';
             ctx.fill();
           }
+
+          // Incandescent Thermal Flash & Expanding Mach Shockwave Ring on detonation (first ~14 min)
+          if (hoursSinceDet >= 0 && hoursSinceDet < 0.24) {
+            const flashP = Math.min(1, hoursSinceDet / 0.14);
+            const flashAlpha = (1 - flashP) * 0.92;
+            const flashR = (isGlobalAllOut ? 14 + mirvBoost * 1.6 : 24) + flashP * (isGlobalAllOut ? 34 : 115);
+            const fGrad = ctx.createRadialGradient(sXY[0], sXY[1], 1, sXY[0], sXY[1], flashR);
+            fGrad.addColorStop(0, `rgba(255, 255, 255, ${flashAlpha.toFixed(3)})`);
+            fGrad.addColorStop(0.35, `rgba(254, 240, 138, ${(flashAlpha * 0.72).toFixed(3)})`);
+            fGrad.addColorStop(0.75, `rgba(249, 115, 22, ${(flashAlpha * 0.3).toFixed(3)})`);
+            fGrad.addColorStop(1, 'rgba(249, 115, 22, 0)');
+            ctx.fillStyle = fGrad;
+            ctx.beginPath();
+            ctx.arc(sXY[0], sXY[1], flashR, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Crisp expanding shockwave ring
+            const shockP = Math.min(1, hoursSinceDet / 0.24);
+            const shockRingR = (isGlobalAllOut ? 10 + mirvBoost : 18) + shockP * (isGlobalAllOut ? 42 : 120);
+            ctx.beginPath();
+            ctx.arc(sXY[0], sXY[1], shockRingR, 0, Math.PI * 2);
+            ctx.strokeStyle = `rgba(254, 249, 195, ${((1 - shockP) * 0.85).toFixed(3)})`;
+            ctx.lineWidth = isGlobalAllOut ? 1.6 : 2.6;
+            ctx.stroke();
+          }
+
+          const pulse = !shouldAnimate ? 0 : Math.sin(animClock * 3.4 + sIdx * 0.4) * 1.8;
+          const bloomR = Math.max(
+            5,
+            ((strike.isPrimary ? 20 : isGlobalAllOut ? 7 + mirvBoost * 0.75 : 12) + pulse) * ringGrow
+          );
+          const core = ctx.createRadialGradient(sXY[0], sXY[1], 1, sXY[0], sXY[1], bloomR);
+          core.addColorStop(0, 'rgba(255, 255, 255, 0.94)');
+          core.addColorStop(0.26, 'rgba(254, 240, 138, 0.76)');
+          core.addColorStop(0.58, 'rgba(239, 68, 68, 0.34)');
+          core.addColorStop(1, 'rgba(239, 68, 68, 0)');
+          ctx.fillStyle = core;
+          ctx.beginPath();
+          ctx.arc(sXY[0], sXY[1], bloomR, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
 
-      // 4.5 Animated Ocean Megatsunami Wavefront Ripples
-      if (result.tsunamiForecast?.isOceanImpact) {
+      // 4.5 Animated Ocean Megatsunami Wavefront Ripples (expands once impact detonates)
+      if (result.tsunamiForecast?.isOceanImpact && simTime >= (result.strikes[0]?.detonationHr ?? 0.02)) {
         const maxR = result.tsunamiForecast.maxThreatRadiusKm;
+        const hrsPostImpact = Math.max(0.05, simTime - (result.strikes[0]?.detonationHr ?? 0.02));
+        const waveGrowth = Math.min(1, (hrsPostImpact * result.tsunamiForecast.waveSpeedKmh) / Math.max(50, maxR));
         const rings = [
           { frac: 1.0, alpha: 0.08, stroke: 'rgba(56, 189, 248, 0.55)' },
           { frac: 0.55, alpha: 0.13, stroke: 'rgba(14, 165, 233, 0.72)' },
           { frac: 0.25, alpha: 0.18, stroke: 'rgba(34, 211, 238, 0.9)' },
         ];
         for (const ring of rings) {
-          const rDeg = Math.min(45, maxR * ring.frac * EARTH_DEG_PER_KM);
+          const rDeg = Math.min(45, maxR * ring.frac * Math.max(0.15, waveGrowth) * EARTH_DEG_PER_KM);
           if (rDeg <= 0.01) continue;
           const circle = geoCircle()
             .center([result.groundZero.lon, result.groundZero.lat])
@@ -927,10 +1288,10 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           ctx.setLineDash([]);
         }
 
-        if (!reducedMotion) {
+        if (shouldAnimate) {
           for (let k = 0; k < 2; k++) {
             const phase = (animClock * 0.22 + k * 0.5) % 1;
-            const rDeg = Math.min(45, maxR * phase * EARTH_DEG_PER_KM);
+            const rDeg = Math.min(45, maxR * Math.max(0.25, waveGrowth) * phase * EARTH_DEG_PER_KM);
             if (rDeg > 0.05) {
               const ripple = geoCircle()
                 .center([result.groundZero.lon, result.groundZero.lat])
@@ -942,49 +1303,6 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
               ctx.stroke();
             }
           }
-        }
-      }
-
-      // 4.8 Live Playback Thermal Flash & Expanding Shockwave Ring
-      if (playbackPhase === 'shockwave' && shockProgressRef.current > 0) {
-        const p = shockProgressRef.current;
-        const outerKm = Math.max(
-          5,
-          result.tsunamiForecast?.isOceanImpact
-            ? result.tsunamiForecast.maxThreatRadiusKm * 0.65
-            : result.blastZones[result.blastZones.length - 1]?.radiusKm ?? 15
-        );
-
-        if (p < 0.3) {
-          const gz = projection([result.groundZero.lon, result.groundZero.lat]);
-          if (isFinitePoint(gz)) {
-            const flashAlpha = (1 - p / 0.3) * 0.95;
-            const flashRad = 22 + (p / 0.3) * 120;
-            const grad = ctx.createRadialGradient(gz[0], gz[1], 2, gz[0], gz[1], flashRad);
-            grad.addColorStop(0, `rgba(255, 255, 255, ${flashAlpha.toFixed(3)})`);
-            grad.addColorStop(0.4, `rgba(254, 240, 138, ${(flashAlpha * 0.72).toFixed(3)})`);
-            grad.addColorStop(0.75, `rgba(249, 115, 22, ${(flashAlpha * 0.32).toFixed(3)})`);
-            grad.addColorStop(1, 'rgba(249, 115, 22, 0)');
-            ctx.fillStyle = grad;
-            ctx.beginPath();
-            ctx.arc(gz[0], gz[1], flashRad, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-
-        const activeRadiusKm = outerKm * p;
-        const waveDeg = Math.min(45, activeRadiusKm * EARTH_DEG_PER_KM);
-        if (waveDeg > 0.002) {
-          const waveCircle = geoCircle()
-            .center([result.groundZero.lon, result.groundZero.lat])
-            .radius(waveDeg)();
-          ctx.beginPath();
-          path(waveCircle);
-          ctx.strokeStyle = result.tsunamiForecast?.isOceanImpact
-            ? `rgba(125, 211, 252, ${(1 - p * 0.35).toFixed(2)})`
-            : `rgba(254, 249, 195, ${(1 - p * 0.3).toFixed(2)})`;
-          ctx.lineWidth = 3.2;
-          ctx.stroke();
         }
       }
 
@@ -1063,7 +1381,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           ctx.stroke();
 
           ctx.setLineDash([7, 5]);
-          ctx.lineDashOffset = reducedMotion ? 0 : -animClock * 16;
+          ctx.lineDashOffset = !shouldAnimate ? 0 : -animClock * 16;
           ctx.strokeStyle = '#67E8F9';
           ctx.lineWidth = 2.2;
           ctx.stroke();
@@ -1098,16 +1416,30 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         ctx.restore();
       }
 
-      // 7. Animated Ballistic Missile Arcs & Glowing Warhead Trails
+      // 7. Wave-Synchronized Ballistic Missile Arcs & Warhead Flight
       if (showTrajectories && result.activeHostileScenario) {
         ctx.save();
-        const drawAnimatedArc = (
+        const drawTimedArc = (
           from: GeoPoint,
           to: GeoPoint,
           baseColor: string,
           headColor: string,
+          launchHr: number,
+          impactHr: number,
           phaseOffset: number
         ) => {
+          // If simTime is before this wave's launch, don't draw yet
+          if (simTime < launchHr) return;
+
+          const inFlight = simTime <= impactHr;
+          const postImpactAge = Math.max(0, simTime - impactHr);
+          // During late fallout hours (>T+18h), soften missile tracks so the 72h fallout cloud stands out clearly
+          const trackAlpha = inFlight
+            ? 0.95
+            : Math.max(0.18, 0.58 - postImpactAge * 0.025);
+
+          ctx.save();
+          ctx.globalAlpha = trackAlpha;
           ctx.beginPath();
           path({
             type: 'LineString',
@@ -1117,15 +1449,22 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             ],
           });
           ctx.strokeStyle = baseColor;
-          ctx.lineWidth = 1.4;
+          ctx.lineWidth = inFlight ? 1.65 : 1.05;
           ctx.setLineDash([4, 4]);
           ctx.stroke();
           ctx.setLineDash([]);
+          ctx.restore();
 
-          if (reducedMotion) return;
+          if (!shouldAnimate && !inFlight) return;
+
           const interp = geoInterpolate([from.lon, from.lat], [to.lon, to.lat]);
-          const prog = (animClock * 0.24 + phaseOffset) % 1;
-          const tailStart = Math.max(0, prog - 0.16);
+          // When in flight, exact physical progress along the timeline; when paused in post-impact overview (simTime <= 8h), subtle looping radar replay
+          if (!inFlight && (isPlaying || simTime > 8)) return;
+
+          const prog = inFlight
+            ? Math.max(0, Math.min(1, (simTime - launchHr) / Math.max(0.02, impactHr - launchHr)))
+            : (animClock * 0.24 + phaseOffset) % 1;
+          const tailStart = Math.max(0, prog - 0.18);
 
           const steps = 10;
           ctx.beginPath();
@@ -1143,51 +1482,82 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           }
           if (started) {
             ctx.strokeStyle = headColor;
-            ctx.lineWidth = 2.4;
+            ctx.lineWidth = inFlight ? 2.8 : 2.1;
             ctx.stroke();
           }
 
           const headXY = projection(interp(prog));
           if (isFinitePoint(headXY)) {
             ctx.beginPath();
-            ctx.arc(headXY[0], headXY[1], 3.2, 0, Math.PI * 2);
+            ctx.arc(headXY[0], headXY[1], inFlight ? 3.8 : 2.8, 0, Math.PI * 2);
             ctx.fillStyle = '#FFFFFF';
             ctx.fill();
             ctx.beginPath();
-            ctx.arc(headXY[0], headXY[1], 7, 0, Math.PI * 2);
+            ctx.arc(headXY[0], headXY[1], inFlight ? 8.5 : 6.2, 0, Math.PI * 2);
             ctx.fillStyle = baseColor;
             ctx.fill();
           }
         };
 
-        if (result.aggressorOrigin) {
-          result.strikes.forEach((strike, idx) => {
-            drawAnimatedArc(
-              result.aggressorOrigin!,
-              { lat: strike.lat, lon: strike.lon },
-              'rgba(239, 68, 68, 0.55)',
-              '#FCA5A5',
-              idx * 0.17
+        if (
+          result.activeHostileScenario.exchangeArcs &&
+          result.activeHostileScenario.exchangeArcs.length > 0
+        ) {
+          const waveTiming: Record<1 | 2 | 3 | 4, [number, number]> = {
+            1: [0.02, 0.24],
+            2: [0.26, 0.68],
+            3: [0.72, 1.32],
+            4: [1.32, 1.92],
+          };
+          result.activeHostileScenario.exchangeArcs.forEach((arc, idx) => {
+            const palette = FACTION_ARC_COLORS[arc.faction] ?? FACTION_ARC_COLORS.russia;
+            const [wStart, wEnd] = waveTiming[arc.wave] ?? [0.02, 0.3];
+            const jitter = (idx % 6) * 0.022;
+            drawTimedArc(
+              arc.from,
+              arc.to,
+              palette.base,
+              palette.head,
+              wStart + jitter * 0.5,
+              wEnd + jitter,
+              (arc.wave - 1) * 0.22 + (idx % 7) * 0.13
             );
           });
-        }
+        } else {
+          if (result.aggressorOrigin) {
+            result.strikes.forEach((strike, idx) => {
+              drawTimedArc(
+                result.aggressorOrigin!,
+                { lat: strike.lat, lon: strike.lon },
+                'rgba(239, 68, 68, 0.6)',
+                '#FCA5A5',
+                strike.launchHr ?? 0.02,
+                strike.detonationHr ?? 0.22,
+                idx * 0.17
+              );
+            });
+          }
 
-        if (result.defenderOrigin && result.responseStrikes.length > 0) {
-          result.responseStrikes.forEach((resp, idx) => {
-            drawAnimatedArc(
-              result.defenderOrigin!,
-              { lat: resp.lat, lon: resp.lon },
-              'rgba(34, 211, 238, 0.65)',
-              '#A5F3FC',
-              0.42 + idx * 0.19
-            );
-          });
+          if (result.defenderOrigin && result.responseStrikes.length > 0) {
+            result.responseStrikes.forEach((resp, idx) => {
+              const rLaunch = 0.32 + idx * 0.025;
+              drawTimedArc(
+                result.defenderOrigin!,
+                { lat: resp.lat, lon: resp.lon },
+                'rgba(34, 211, 238, 0.68)',
+                '#A5F3FC',
+                rLaunch,
+                rLaunch + 0.38,
+                0.42 + idx * 0.19
+              );
+            });
+          }
         }
         ctx.restore();
       }
 
       // 8. Response Targets, Secondary Strikes, Ground Zero & User Location
-      if (result.responseStrikes.length > 0) {
+      if (result.responseStrikes.length > 0 && !isGlobalAllOut && simTime >= 0.32) {
         for (const resp of result.responseStrikes) {
           const xy = projection([resp.lon, resp.lat]);
           if (
@@ -1231,17 +1601,36 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
 
       for (const strike of result.strikes) {
         if (strike.isPrimary) continue;
+        const detHr = strike.detonationHr ?? 0.02;
         const xy = projection([strike.lon, strike.lat]);
         if (!isFinitePoint(xy)) continue;
+
+        if (simTime < detHr) {
+          // Subtle radar target lock cross before detonation if missile wave has launched
+          if (simTime >= (strike.launchHr ?? 0)) {
+            ctx.beginPath();
+            ctx.arc(xy[0], xy[1], 4, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(248, 113, 113, 0.45)';
+            ctx.lineWidth = 0.9;
+            ctx.stroke();
+          }
+          continue;
+        }
+
+        const dotR = isGlobalAllOut
+          ? (strike.warheadCount ?? 1) >= 80
+            ? 4.2
+            : 2.8
+          : 5;
         ctx.beginPath();
-        ctx.arc(xy[0], xy[1], 5, 0, Math.PI * 2);
+        ctx.arc(xy[0], xy[1], dotR, 0, Math.PI * 2);
         ctx.fillStyle = '#EF4444';
         ctx.fill();
         ctx.strokeStyle = '#FEF08A';
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = isGlobalAllOut ? 0.9 : 1.2;
         ctx.stroke();
 
-        if (result.activeHostileScenario) {
+        if (result.activeHostileScenario && (!isGlobalAllOut || zoom >= 3.6)) {
           ctx.font = '600 9.5px "IBM Plex Mono", monospace';
           const sLabel = strike.label.split(' (')[0];
           const tw = ctx.measureText(sLabel).width;
@@ -1259,7 +1648,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
       if (isFinitePoint(gzXY)) {
         ctx.save();
         ctx.translate(gzXY[0], gzXY[1]);
-        const rot = reducedMotion ? 0 : animClock * 0.45;
+        const rot = !shouldAnimate ? 0 : animClock * 0.45;
         ctx.rotate(rot);
         ctx.strokeStyle = 'rgba(254, 240, 138, 0.85)';
         ctx.lineWidth = 1.4;
@@ -1381,7 +1770,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
 
       ctx.restore();
 
-      if (!reducedMotion) {
+      if (shouldAnimate) {
         rafId = window.requestAnimationFrame(drawFrame);
       }
     };
@@ -1399,14 +1788,14 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     result,
     wind,
     regionalWindField,
-    plumeProgress,
     showBlast,
     showPlume,
     showWind,
     showEvac,
     showTrajectories,
+    animateMotion,
     isPlaying,
-    playbackPhase,
+    scrubNonce,
     zoom,
   ]);
 
@@ -1516,7 +1905,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
-    setZoom((z) => Math.max(1.0, Math.min(85, z * factor)));
+    setZoom((z) => Math.max(0.55, Math.min(85, z * factor)));
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
@@ -1528,7 +1917,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         pinchRef.current = { dist, startZoom: zoom };
       } else {
         const ratio = dist / Math.max(10, pinchRef.current.dist);
-        setZoom(Math.max(1.0, Math.min(85, pinchRef.current.startZoom * ratio)));
+        setZoom(Math.max(0.55, Math.min(85, pinchRef.current.startZoom * ratio)));
       }
     }
   };
@@ -1664,7 +2053,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           Layers
         </button>
 
-        {/* Live Impact Playback Controls */}
+        {/* Live 72-Hour Playback Controls */}
         <div className="flex items-center bg-[#090E19]/92 border border-[#1E2D45] p-0.5">
           <button
             type="button"
@@ -1683,31 +2072,20 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             ) : (
               <>
                 <Play className="w-3.5 h-3.5" />
-                Play Impact
+                Play 72h
               </>
             )}
           </button>
-          {(isPlaying || playbackPhase !== 'idle') && (
-            <button
-              type="button"
-              onClick={handleResetPlayback}
-              title="Reset playback"
-              className="p-1.5 text-slate-400 hover:text-slate-100 transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleResetPlayback}
+            title="Reset timeline to T+0"
+            className="p-1.5 text-slate-400 hover:text-slate-100 transition-colors"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
-
-      {/* Live Playback Telemetry Banner */}
-      {isPlaying && (
-        <div className="absolute top-14 left-3 z-10 bg-[#060911]/94 border border-amber-500/55 px-3 py-1.5 text-[11px] font-mono tabular-nums text-amber-200">
-          {playbackPhase === 'shockwave'
-            ? `SHOCKWAVE EXPANDING · T+${shockSecondsReadout}s`
-            : `FALLOUT / PLUME PROGRESSION · MET T+${elapsedHours}h`}
-        </div>
-      )}
 
       {/* Placement Guidance Banner */}
       {clickMode !== 'pan' && (
@@ -1730,6 +2108,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             { label: 'Jet-Stream Wind Field', checked: showWind, toggle: () => setShowWind((v) => !v) },
             { label: 'Evacuation Corridor', checked: showEvac, toggle: () => setShowEvac((v) => !v) },
             { label: 'Attack & Response Arcs', checked: showTrajectories, toggle: () => setShowTrajectories((v) => !v) },
+            { label: 'Live Map Animation', checked: animateMotion, toggle: () => setAnimateMotion((v) => !v) },
           ].map((item) => (
             <label
               key={item.label}
@@ -1771,7 +2150,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
 
       {/* Dynamic Calibrated Scale Bar */}
       {scaleBar && (
-        <div className="absolute bottom-11 left-3 z-10 pointer-events-none flex flex-col gap-0.5 font-mono text-[10px] text-slate-300">
+        <div className="absolute bottom-[98px] sm:bottom-[90px] left-3 z-10 pointer-events-none flex flex-col gap-0.5 font-mono text-[10px] text-slate-300">
           <div className="flex items-center justify-between gap-2">
             <span>0</span>
             <span>
@@ -1785,8 +2164,138 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         </div>
       )}
 
+      {/* Active Global All-Out Nuclear Event HUD Overlay */}
+      {result.activeHostileScenario?.isGlobalAllOut && result.activeHostileScenario.globalEventMeta && (
+        <div className="absolute top-14 left-3 z-10 pointer-events-none bg-[#090407]/90 border border-red-500/60 px-3 py-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono">
+          <span className="text-red-400 font-bold tracking-wide uppercase">
+            ● GLOBAL ALL-OUT EXCHANGE
+          </span>
+          <span className="text-amber-300">
+            {result.activeHostileScenario.globalEventMeta.totalWarheadsDeployed.toLocaleString()} WARHEADS
+          </span>
+          <span className="text-slate-300">
+            {result.activeHostileScenario.globalEventMeta.totalMegatons.toLocaleString()} MT
+          </span>
+          <span className="text-cyan-300">
+            {result.globalCoolingC}°C NUCLEAR WINTER ({result.activeHostileScenario.globalEventMeta.sootTg} Tg SOOT)
+          </span>
+        </div>
+      )}
+
+      {/* Interactive 72-Hour Scenario Unfolding & Fallout Timeline Bar */}
+      <div className="absolute bottom-8 left-3 right-14 z-10 bg-[#060A13]/94 border border-[#1E2D45] px-2.5 py-2 space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] sm:text-[11px] font-mono tabular-nums">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={handleTogglePlay}
+              className={`flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider border transition-colors shrink-0 ${
+                isPlaying
+                  ? 'bg-amber-500/20 text-amber-200 border-amber-500/60'
+                  : 'bg-cyan-500/15 text-cyan-200 border-cyan-500/50 hover:bg-cyan-500/25'
+              }`}
+            >
+              {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+              {isPlaying ? 'Pause' : 'Play 72h'}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setPlaybackSpeed((s) => (s === 1 ? 2 : s === 2 ? 4 : 1))
+              }
+              title="Change playback speed"
+              className="px-1.5 py-0.5 text-[10px] text-slate-300 bg-[#0B111E] border border-[#1E2D45] hover:border-cyan-500/50 transition-colors shrink-0"
+            >
+              {playbackSpeed}×
+            </button>
+            <span className="text-amber-300 font-bold shrink-0">
+              {formatSimClock(simTimeDisplay)}
+            </span>
+            <span className="text-slate-200 truncate hidden md:inline">
+              {timelinePhaseInfo.phaseLabel}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2.5 text-slate-400 shrink-0">
+            <span>
+              DETONATED{' '}
+              <span className="text-red-300 font-semibold">
+                {timelinePhaseInfo.detonatedCount}/{timelinePhaseInfo.totalStrikes}
+              </span>
+            </span>
+            {timelinePhaseInfo.estReachKm > 0 && (
+              <span className="hidden sm:inline">
+                FALLOUT REACH{' '}
+                <span className="text-amber-300 font-semibold">
+                  ~{timelinePhaseInfo.estReachKm.toLocaleString()} km
+                </span>
+              </span>
+            )}
+            {result.mode === 'nuclear' && simTimeDisplay >= 1 && (
+              <span className="hidden lg:inline">
+                7-10 DECAY{' '}
+                <span className="text-cyan-300 font-semibold">
+                  {timelinePhaseInfo.decayPct < 10
+                    ? timelinePhaseInfo.decayPct.toFixed(1)
+                    : Math.round(timelinePhaseInfo.decayPct)}
+                  %
+                </span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="range"
+            aria-label="72-hour impact and fallout timeline"
+            min={0}
+            max={MAX_TIMELINE_HOURS}
+            step={0.05}
+            value={simTimeDisplay}
+            onChange={(e) => {
+              setIsPlaying(false);
+              handleScrubTime(Number(e.target.value));
+            }}
+            className="flex-1 telemetry-slider"
+          />
+          <div className="hidden sm:flex items-center gap-1 shrink-0 font-mono text-[10px]">
+            {(
+              [
+                { label: '0m', hrs: 0 },
+                { label: '15m', hrs: 0.25 },
+                { label: '1h', hrs: 1 },
+                { label: '6h', hrs: 6 },
+                { label: '24h', hrs: 24 },
+                { label: '48h', hrs: 48 },
+                { label: '72h', hrs: 72 },
+              ] as const
+            ).map((tick) => {
+              const active = Math.abs(simTimeDisplay - tick.hrs) < (tick.hrs < 1 ? 0.12 : 1.5);
+              return (
+                <button
+                  key={tick.label}
+                  type="button"
+                  onClick={() => {
+                    setIsPlaying(false);
+                    handleScrubTime(tick.hrs);
+                  }}
+                  className={`px-1.5 py-0.5 border transition-colors ${
+                    active
+                      ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/60'
+                      : 'bg-[#0B111E] text-slate-400 border-[#1E2D45] hover:text-slate-100'
+                  }`}
+                >
+                  {tick.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
       {/* Right-Side Zoom & Focus Controls */}
-      <div className="absolute bottom-14 right-3 flex flex-col gap-1 z-10">
+      <div className="absolute bottom-10 right-3 flex flex-col gap-1 z-10">
         <button
           type="button"
           title="Zoom in"
@@ -1798,7 +2307,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         <button
           type="button"
           title="Zoom out"
-          onClick={() => setZoom((z) => Math.max(1, z / 1.45))}
+          onClick={() => setZoom((z) => Math.max(0.55, z / 1.45))}
           className="w-9 h-9 flex items-center justify-center bg-[#090E19]/92 border border-[#1E2D45] text-slate-200 hover:border-cyan-500/60 hover:text-cyan-300 transition-colors"
         >
           <Minus className="w-4 h-4" />
@@ -1853,22 +2362,49 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         </div>
 
         <div className="hidden sm:flex items-center gap-3 text-slate-400">
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block w-2.5 h-2.5 bg-red-500/75 border border-red-400" />
-            Incoming Attack
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block w-2.5 h-2.5 bg-cyan-400/35 border border-cyan-300" />
-            National Response
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block w-2.5 h-2.5 bg-amber-500/55 border border-amber-400" />
-            Fallout / Ash
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block w-2.5 h-0.5 bg-cyan-400" />
-            Escape Route
-          </span>
+          {result.activeHostileScenario?.isGlobalAllOut ? (
+            <>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-cyan-400" />
+                US/NATO
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-red-500" />
+                Russia
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-amber-400" />
+                China
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-violet-400" />
+                India/Pak
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-yellow-300" />
+                Mid-East
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 bg-red-500/75 border border-red-400" />
+                Incoming Attack
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 bg-cyan-400/35 border border-cyan-300" />
+                National Response
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 bg-amber-500/55 border border-amber-400" />
+                Fallout / Ash
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-cyan-400" />
+                Escape Route
+              </span>
+            </>
+          )}
         </div>
       </div>
     </div>

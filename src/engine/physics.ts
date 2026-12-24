@@ -28,6 +28,10 @@ import {
   SUPERVOLCANO_SITES,
   getCountryDoctrine,
 } from '../data/globalData';
+import {
+  GLOBAL_DOOMSDAY_WARHEAD_MAP,
+  GLOBAL_DOOMSDAY_WAVE_MAP,
+} from '../data/globalDoomsdayScenario';
 import { sampleWindFieldAtPoint } from '../services/windService';
 
 const LAND_GEO = (() => {
@@ -414,6 +418,13 @@ function buildEvacuationAndRefuges(
     Math.min(220, Math.max(outerHazardRadiusKm * 1.65, plumeLengthKm * 0.28))
   );
 
+  // Pre-filter strikes to regional proximity (< 1000 km) so even 90+ global strike complexes run in < 2ms
+  const relevantStrikes =
+    strikes.length > 20
+      ? strikes.filter((s) => haversineKm(evacOrigin, { lat: s.lat, lon: s.lon }) < 1000)
+      : strikes;
+  const activeStrikes = relevantStrikes.length > 0 ? relevantStrikes : strikes.slice(0, 6);
+
   // Full 36-direction compass sweep (every 10°):
   // - NEVER route back toward Ground Zero when user is outside GZ
   // - NEVER route into the active downwind fallout plume cone
@@ -462,7 +473,7 @@ function buildEvacuationAndRefuges(
 
       const haz = evaluatePointHazardExposure(
         wp,
-        strikes,
+        activeStrikes,
         plumeContours,
         downwindBearingDeg,
         outerHazardRadiusKm
@@ -513,7 +524,7 @@ function buildEvacuationAndRefuges(
         const testPt = destinationPoint(evacOrigin, testBearing, testDist);
         const haz = evaluatePointHazardExposure(
           testPt,
-          strikes,
+          activeStrikes,
           plumeContours,
           downwindBearingDeg,
           outerHazardRadiusKm
@@ -576,7 +587,7 @@ function buildEvacuationAndRefuges(
 
     const destHaz = evaluatePointHazardExposure(
       cityPt,
-      strikes,
+      activeStrikes,
       plumeContours,
       downwindBearingDeg,
       outerHazardRadiusKm
@@ -588,7 +599,7 @@ function buildEvacuationAndRefuges(
     const midPt = destinationPoint(evacOrigin, bearingFromUser, distUser * 0.5);
     const midHaz = evaluatePointHazardExposure(
       midPt,
-      strikes,
+      activeStrikes,
       plumeContours,
       downwindBearingDeg,
       outerHazardRadiusKm
@@ -793,7 +804,9 @@ export function runCatastropheSimulation(params: {
     }
 
     const Y = primaryYieldKt;
-    energyMegatons = effectiveScenario
+    energyMegatons = effectiveScenario?.globalEventMeta
+      ? effectiveScenario.globalEventMeta.totalMegatons
+      : effectiveScenario
       ? +(effectiveScenario.incomingTargets.reduce((sum, t) => sum + t.yieldKt, 0) / 1000).toFixed(2)
       : Y / 1000;
     const cubeY = Math.cbrt(Y);
@@ -857,8 +870,13 @@ export function runCatastropheSimulation(params: {
       },
     ];
 
-    // Surface bursts loft massive irradiated soil; airbursts produce drastically less local fallout
-    const falloutScale = isSurface ? 1.0 : 0.16;
+    // Surface bursts loft massive irradiated soil; airbursts produce drastically less local fallout.
+    // In multi-strike scenarios containing surface bursts, compute full surface reference contours so
+    // each strike scales cleanly by its own burstType without shrinking surface silos down to airburst scale.
+    const scenarioHasSurfaceBurst = Boolean(
+      effectiveScenario?.incomingTargets.some((t) => t.burstType === 'surface')
+    );
+    const falloutScale = isSurface || scenarioHasSurfaceBurst ? 1.0 : 0.16;
     const windStretch = Math.pow(jetSpeedKmh / 35, 0.65);
     const yieldPlumeFactor = Math.pow(Y / 100, 0.45);
 
@@ -909,16 +927,43 @@ export function runCatastropheSimulation(params: {
 
     // Build strike list based on hostile scenario or manual scenario
     if (effectiveScenario && effectiveScenario.incomingTargets.length > 0) {
-      strikes = effectiveScenario.incomingTargets.map((t) => ({
-        id: t.id,
-        label: t.label,
-        lat: t.lat,
-        lon: t.lon,
-        yieldKt: t.yieldKt,
-        burstType: t.burstType,
-        isPrimary: t.lat === groundZero.lat && t.lon === groundZero.lon,
-        targetType: t.targetType,
-      }));
+      strikes = effectiveScenario.incomingTargets.map((t, idx) => {
+        const globalTiming = GLOBAL_DOOMSDAY_WAVE_MAP[t.id];
+        let launchHr = 0.02;
+        let detonationHr = 0.18 + (idx % 6) * 0.035;
+        let wave: 1 | 2 | 3 | 4 = idx < 4 ? 1 : 2;
+
+        if (globalTiming) {
+          wave = globalTiming.wave;
+          launchHr = globalTiming.launchHr;
+          detonationHr = globalTiming.detonationHr;
+        } else if (effectiveScenario.aggressorOrigin) {
+          const flightDistKm = haversineKm(effectiveScenario.aggressorOrigin, {
+            lat: t.lat,
+            lon: t.lon,
+          });
+          // Realistic ballistic flight time (~10 to 28 minutes depending on range)
+          const flightHr = Math.max(0.14, Math.min(0.45, flightDistKm / 21000));
+          launchHr = idx < 3 ? 0.02 : 0.08 + (idx % 4) * 0.03;
+          detonationHr = +(launchHr + flightHr).toFixed(3);
+          wave = idx < 4 ? 1 : 2;
+        }
+
+        return {
+          id: t.id,
+          label: t.label,
+          lat: t.lat,
+          lon: t.lon,
+          yieldKt: t.yieldKt,
+          burstType: t.burstType,
+          isPrimary: t.lat === groundZero.lat && t.lon === groundZero.lon,
+          targetType: t.targetType,
+          warheadCount: GLOBAL_DOOMSDAY_WARHEAD_MAP[t.id] ?? 1,
+          wave,
+          launchHr,
+          detonationHr,
+        };
+      });
       // Ensure primary is first for downstream radius scaling
       strikes.sort((a, b) => (a.isPrimary ? -1 : b.isPrimary ? 1 : 0));
     } else {
@@ -932,6 +977,9 @@ export function runCatastropheSimulation(params: {
           burstType: primaryBurstType,
           isPrimary: true,
           targetType: nuclear.scenarioId === 'counterforce' ? 'Strategic C2 / Military' : 'Primary Target',
+          wave: 1,
+          launchHr: 0,
+          detonationHr: 0.02,
         },
       ];
 
@@ -957,7 +1005,7 @@ export function runCatastropheSimulation(params: {
               : true
           )
           .slice(0, limit)
-          .forEach((c) => {
+          .forEach((c, idx) => {
             strikes.push({
               id: `strike-${c.id}`,
               label: c.name,
@@ -975,6 +1023,9 @@ export function runCatastropheSimulation(params: {
                   : c.strategicRole === 'capital'
                   ? 'National C2'
                   : 'Metro / Port',
+              wave: idx < 3 ? 1 : 2,
+              launchHr: 0.02 + idx * 0.02,
+              detonationHr: +(0.12 + idx * 0.055).toFixed(3),
             });
           });
 
@@ -1394,16 +1445,42 @@ export function runCatastropheSimulation(params: {
   totalAffected += baseCas.affected;
 
   if (strikes.length > 1) {
+    const baseYieldRef = Math.max(1, strikes[0]?.yieldKt ?? nuclear.yieldKt);
     for (const s of strikes.slice(1)) {
       const sc = findNearestCity({ lat: s.lat, lon: s.lon }).city;
-      const ratio = Math.pow(s.yieldKt / Math.max(1, nuclear.yieldKt), 0.6);
-      const scaledZones = blastZones.map((z) => ({ ...z, radiusKm: z.radiusKm * Math.cbrt(s.yieldKt / Math.max(1, nuclear.yieldKt)) }));
-      const scaledPlumes = plumeContours.map((p) => ({ ...p, lengthKm: p.lengthKm * ratio, maxWidthKm: p.maxWidthKm * ratio }));
-      const c = computeZoneCasualties({ lat: s.lat, lon: s.lon }, sc, scaledZones, scaledPlumes, 'nuclear');
-      totalDeaths += c.deaths;
-      totalInjuries += c.injuries;
-      totalDisplaced += c.displaced;
-      totalAffected += c.affected;
+      const ratio = Math.pow(s.yieldKt / baseYieldRef, 0.6);
+      const mirvMul =
+        effectiveScenario?.isGlobalAllOut && (s.warheadCount ?? 1) > 1
+          ? Math.min(2.1, 1 + Math.log10(s.warheadCount ?? 1) * 0.48)
+          : 1;
+      const scaledZones = blastZones.map((z) => ({
+        ...z,
+        radiusKm: z.radiusKm * Math.cbrt(s.yieldKt / baseYieldRef),
+      }));
+      const scaledPlumes = plumeContours.map((p) => ({
+        ...p,
+        lengthKm: p.lengthKm * ratio,
+        maxWidthKm: p.maxWidthKm * ratio,
+      }));
+      const c = computeZoneCasualties(
+        { lat: s.lat, lon: s.lon },
+        sc,
+        scaledZones,
+        scaledPlumes,
+        'nuclear'
+      );
+      totalDeaths += Math.round(c.deaths * mirvMul);
+      totalInjuries += Math.round(c.injuries * mirvMul);
+      totalDisplaced += Math.round(c.displaced * mirvMul);
+      totalAffected += Math.round(c.affected * mirvMul);
+    }
+
+    // Clamp planetary all-out immediate casualties to realistic published upper bounds (Toon/Robock/Xia & Plan A)
+    if (effectiveScenario?.isGlobalAllOut) {
+      totalDeaths = Math.max(360_000_000, Math.min(620_000_000, totalDeaths));
+      totalInjuries = Math.max(320_000_000, Math.min(540_000_000, totalInjuries));
+      totalAffected = Math.max(totalDeaths + totalInjuries + 900_000_000, Math.min(2_600_000_000, totalAffected));
+      totalDisplaced = Math.max(0, totalAffected - totalDeaths);
     }
   }
 

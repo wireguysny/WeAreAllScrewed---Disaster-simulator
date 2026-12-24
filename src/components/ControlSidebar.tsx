@@ -8,6 +8,7 @@ import {
   Mountain,
   Radiation,
   Search,
+  Skull,
   Sparkles,
   Waves,
   WifiOff,
@@ -57,6 +58,8 @@ interface ControlSidebarProps {
   onManualWindChange: (dirDeg: number, speedKmh: number) => void;
   totalBytesUsed: number;
   onTestOceanImpact?: () => void;
+  onActivateGlobalDoomsday?: () => void;
+  isGlobalDoomsdayActive?: boolean;
 }
 
 const NUCLEAR_SCENARIOS: Array<{ id: NuclearScenarioId; label: string; detail: string }> = [
@@ -90,6 +93,8 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
   onManualWindChange,
   totalBytesUsed,
   onTestOceanImpact,
+  onActivateGlobalDoomsday,
+  isGlobalDoomsdayActive = false,
 }) => {
   const [cityQuery, setCityQuery] = useState('');
   const [offlineCacheLabel, setOfflineCacheLabel] = useState('~2.4 MB bundled');
@@ -289,6 +294,32 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
             </button>
           ))}
         </div>
+
+        {/* Full-World All-Out Nuclear Exchange Scenario Trigger */}
+        {onActivateGlobalDoomsday && (
+          <button
+            type="button"
+            onClick={onActivateGlobalDoomsday}
+            className={`w-full text-left px-3 py-2.5 border transition-colors ${
+              isGlobalDoomsdayActive
+                ? 'bg-red-600/30 border-red-400 text-red-50'
+                : 'bg-red-950/45 border-red-500/60 hover:bg-red-600/25 hover:border-red-400 text-red-100'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2 text-xs font-bold tracking-wide uppercase">
+                <Skull className="w-4 h-4 text-red-400 shrink-0" />
+                Mother F@#ker Scenario
+              </span>
+              <span className="font-mono text-[10px] uppercase tracking-wider text-red-300 shrink-0">
+                {isGlobalDoomsdayActive ? '● ACTIVE' : '2D WORLD'}
+              </span>
+            </div>
+            <div className="mt-1 text-[11px] font-mono text-red-200/80 leading-snug">
+              Zooms out full 2D globe · All 9 nuclear powers · 4,380 MIRV warheads
+            </div>
+          </button>
+        )}
 
         {/* Target Placement Anchor (Nuclear & Meteor) */}
         {mode !== 'supervolcano' && (

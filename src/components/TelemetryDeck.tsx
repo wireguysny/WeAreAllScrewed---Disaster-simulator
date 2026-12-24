@@ -4,10 +4,12 @@ import {
   Clock,
   Compass,
   Crosshair,
+  Flame,
   Globe,
   Navigation,
   Shield,
   ShieldAlert,
+  Skull,
   Target,
   Users,
   Waves,
@@ -16,6 +18,7 @@ import {
   CountryDoctrine,
   GeoPoint,
   HostileAttackScenario,
+  NuclearFactionId,
   ShelterType,
   SimulationResult,
   WindVector,
@@ -34,11 +37,26 @@ interface TelemetryDeckProps {
   onActivateHostileScenario: (scenario: HostileAttackScenario) => void;
   onClearHostileScenario: () => void;
   onShowGlobalExchange: () => void;
+  onActivateGlobalDoomsday?: () => void;
+  isGlobalDoomsdayActive?: boolean;
   shelterType: ShelterType;
   onShelterTypeChange: (next: ShelterType) => void;
 }
 
+const FACTION_DOT_COLOR: Record<NuclearFactionId, string> = {
+  'us-nato': '#38BDF8',
+  'uk-france': '#60A5FA',
+  russia: '#EF4444',
+  china: '#F97316',
+  dprk: '#E879F9',
+  india: '#FACC15',
+  pakistan: '#4ADE80',
+  israel: '#2DD4BF',
+  'iran-coalition': '#FB7185',
+};
+
 function formatNumber(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toLocaleString();
@@ -55,6 +73,8 @@ export const TelemetryDeck: React.FC<TelemetryDeckProps> = ({
   onActivateHostileScenario,
   onClearHostileScenario,
   onShowGlobalExchange,
+  onActivateGlobalDoomsday,
+  isGlobalDoomsdayActive = false,
   shelterType,
   onShelterTypeChange,
 }) => {
@@ -415,6 +435,45 @@ export const TelemetryDeck: React.FC<TelemetryDeckProps> = ({
                 </div>
               </div>
 
+              {onActivateGlobalDoomsday && (
+                <div
+                  className={`border p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                    isGlobalDoomsdayActive
+                      ? 'bg-red-950/50 border-red-400/80'
+                      : 'bg-[#12090D] border-red-500/45'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Skull className="w-4 h-4 text-red-400 shrink-0" />
+                      <span className="text-sm font-bold text-red-100 uppercase tracking-wide">
+                        Mother F@#ker Scenario — Total Global Nuclear Exchange
+                      </span>
+                      {isGlobalDoomsdayActive && (
+                        <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-red-300 border border-red-400/50 px-1.5 py-0.5 bg-red-500/15">
+                          ● ACTIVE
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-300 leading-relaxed max-w-4xl">
+                      Resets the map to a full 2D world view and simulates a 4-wave global war-game escalation committing every nuclear-armed nation and alliance asset (US/NATO, Russia, China, UK/France, India, Pakistan, Israel, DPRK, and regional coalitions) — 4,380 deployed MIRV warheads across 91 primary strategic complexes.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onActivateGlobalDoomsday}
+                    className={`shrink-0 flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold uppercase tracking-wider border transition-colors whitespace-nowrap ${
+                      isGlobalDoomsdayActive
+                        ? 'bg-red-500 text-[#07090E] border-red-300 hover:bg-red-400'
+                        : 'bg-red-600/25 hover:bg-red-600/40 text-red-100 border-red-500/80'
+                    }`}
+                  >
+                    <Skull className="w-4 h-4 shrink-0" />
+                    {isGlobalDoomsdayActive ? 'Re-Center 2D World View' : 'Mother F@#ker Scenario'}
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                 {hostileScenarios.map((scenario) => {
                   const isActive = activeHostileScenarioId === scenario.id;
@@ -459,6 +518,131 @@ export const TelemetryDeck: React.FC<TelemetryDeckProps> = ({
                 })}
               </div>
 
+              {/* Global War-Game Briefing (Visible when Mother F@#ker Scenario is active) */}
+              {result.activeHostileScenario?.globalEventMeta && (
+                <div className="bg-[#07090E] border border-red-500/50 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#1F2A3C]">
+                    <div className="flex items-center gap-2">
+                      <Flame className="w-4 h-4 text-red-400 shrink-0" />
+                      <div>
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-red-200">
+                          Global War-Game Escalation &amp; Committed Arsenal Briefing
+                        </h4>
+                        <p className="text-[11px] text-slate-400">
+                          All 9 nuclear-armed states + NATO sharing + regional theater forces committed in 4 sequential waves
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Planetary Impact KPI Row */}
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono tabular-nums text-xs">
+                    <div className="bg-[#0B0F18] border border-[#1F2A3C] p-2.5">
+                      <div className="text-[10px] uppercase text-slate-400">Warheads Deployed</div>
+                      <div className="text-base font-semibold text-red-300">
+                        {result.activeHostileScenario.globalEventMeta.totalWarheadsDeployed.toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F18] border border-[#1F2A3C] p-2.5">
+                      <div className="text-[10px] uppercase text-slate-400">Total Yield</div>
+                      <div className="text-base font-semibold text-amber-300">
+                        {result.activeHostileScenario.globalEventMeta.totalMegatons.toLocaleString()} Mt
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F18] border border-[#1F2A3C] p-2.5">
+                      <div className="text-[10px] uppercase text-slate-400">Stratospheric Soot</div>
+                      <div className="text-base font-semibold text-orange-300">
+                        {result.activeHostileScenario.globalEventMeta.sootTg} Tg
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F18] border border-[#1F2A3C] p-2.5">
+                      <div className="text-[10px] uppercase text-slate-400">Nuclear Winter</div>
+                      <div className="text-base font-semibold text-cyan-300">
+                        {result.activeHostileScenario.globalCoolingC}°C
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F18] border border-[#1F2A3C] p-2.5 col-span-2 sm:col-span-1">
+                      <div className="text-[10px] uppercase text-slate-400">2-Yr Famine Risk</div>
+                      <div className="text-xs font-semibold text-red-300 leading-tight pt-0.5">
+                        {result.activeHostileScenario.globalEventMeta.nuclearWinterFamineRisk}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 4 Escalation Waves */}
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                      Chronological Escalation Sequence (4 Waves)
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2">
+                      {result.activeHostileScenario.globalEventMeta.phases.map((phase) => (
+                        <div
+                          key={phase.wave}
+                          className="bg-[#0B0F18] border border-[#1F2A3C] p-3 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                            <span className="text-red-300 font-semibold">
+                              WAVE 0{phase.wave} · {phase.window}
+                            </span>
+                            <span className="text-slate-400">
+                              ~{phase.warheadsCommitted.toLocaleString()} whd
+                            </span>
+                          </div>
+                          <div className="text-xs font-semibold text-slate-100 leading-snug">
+                            {phase.title}
+                          </div>
+                          <p className="text-[11px] text-slate-400 leading-relaxed">
+                            {phase.summary}
+                          </p>
+                          <div className="text-[10px] font-mono text-cyan-300/90 pt-1 border-t border-[#172030]">
+                            {phase.actors}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* All Participating Nuclear Powers & Assets */}
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                      Participating Nuclear Powers &amp; Committed Assets
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {result.activeHostileScenario.globalEventMeta.participatingPowers.map((power) => (
+                        <div
+                          key={power.name}
+                          className="bg-[#0B0F18] border border-[#1F2A3C] p-2.5 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                              <span
+                                className="inline-block w-2 h-2 shrink-0"
+                                style={{ backgroundColor: FACTION_DOT_COLOR[power.faction] }}
+                              />
+                              {power.name}
+                            </span>
+                            <span className="font-mono text-[10px] text-amber-300 shrink-0">
+                              {power.arsenalCommitted}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 leading-snug">
+                            {power.primaryAssets}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* War-Game & Published Literature Basis */}
+                  <div className="pt-2 border-t border-[#1F2A3C] text-[11px] text-slate-400 leading-relaxed">
+                    <span className="font-mono uppercase text-slate-300 mr-1.5">
+                      War-Game &amp; Research Basis:
+                    </span>
+                    {result.activeHostileScenario.globalEventMeta.sourcesSummary}
+                  </div>
+                </div>
+              )}
+
               {/* Active Hostile Scenario Dual-Column Breakdown: All Attacked Locations + National Response */}
               {result.activeHostileScenario && (
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
@@ -469,10 +653,14 @@ export const TelemetryDeck: React.FC<TelemetryDeckProps> = ({
                         <Target className="w-4 h-4 text-red-400 shrink-0" />
                         <div>
                           <div className="text-xs font-semibold text-red-300">
-                            Locations Attacked ({result.activeHostileScenario.incomingTargets.length} Incoming Warheads)
+                            {result.activeHostileScenario.globalEventMeta
+                              ? `Global Strategic Targets (${result.activeHostileScenario.incomingTargets.length} Complexes · ${result.activeHostileScenario.globalEventMeta.totalWarheadsDeployed.toLocaleString()} Warheads)`
+                              : `Locations Attacked (${result.activeHostileScenario.incomingTargets.length} Incoming Warheads)`}
                           </div>
                           <div className="text-[11px] text-slate-400">
-                            Aggressor: {result.activeHostileScenario.aggressorName} · Click any location to inspect on map
+                            {result.activeHostileScenario.isGlobalAllOut
+                              ? 'All 9 nuclear states + NATO / regional coalitions · Click any complex to zoom in'
+                              : `Aggressor: ${result.activeHostileScenario.aggressorName} · Click any location to inspect on map`}
                           </div>
                         </div>
                       </div>
